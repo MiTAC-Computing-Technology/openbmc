@@ -1,0 +1,84 @@
+From 6d84cd778bc963656278af668db9081fa8e9b6cf Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Tue, 22 Sep 2026 00:00:00 +0000
+Subject: [PATCH] Support AMD SBRMI DIMM temperature labels
+
+AMD's SBRMI hwmon driver names DIMM thermal channels using labels such as
+DIMM_TS0_UMC0. Classify these channels as temperature sensors while keeping
+the complete label available for Entity Manager name customization.
+
+Accept the socket-specific hwmon names used by AMD APML, such as sbrmi_0.0
+and sbrmi_1.0, so PSUSensor does not reject the devices before scanning their
+power and temperature channels.
+
+Use the shared DIMM threshold label so a platform can apply one temperature
+policy to every SBRMI DIMM thermal channel without affecting power sensors.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/psu/PSUSensorMain.cpp | 34 ++++++++++++++++++++++++++++------
+ 1 file changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/psu/PSUSensorMain.cpp b/src/psu/PSUSensorMain.cpp
+index 061c4c79f..84516e596 100644
+--- a/src/psu/PSUSensorMain.cpp
++++ b/src/psu/PSUSensorMain.cpp
+@@ -345,7 +345,9 @@ static void createSensorsCallback(
+         std::getline(nameFile, pmbusName);
+         nameFile.close();
+ 
+-        if (!sensorTypes.contains(pmbusName))
++        // AMD APML uses socket-specific hwmon names such as sbrmi_0.0.
++        const bool isSbrmiHwmon = pmbusName.starts_with("sbrmi_");
++        if (!sensorTypes.contains(pmbusName) && !isSbrmiHwmon)
+         {
+             // To avoid this error message, add your driver name to
+             // the pmbusNames vector at the top of this file.
+@@ -735,10 +737,22 @@ static void createSensorsCallback(
+                     continue;
+                 }
+             }
+-            auto it = std::find_if(labelHead.begin(), labelHead.end(),
+-                                   static_cast<int (*)(int)>(std::isdigit));
+-            std::string_view labelHeadView(
+-                labelHead.data(), std::distance(labelHead.begin(), it));
++            std::string_view labelHeadView;
++            if (labelHead.starts_with("DIMM_TS"))
++            {
++                // AMD SBRMI exposes DIMM thermal channels with labels such as
++                // DIMM_TS0_UMC0. Treat them as temperature sensors while
++                // retaining the full label for per-channel configuration.
++                labelHeadView = "temp";
++            }
++            else
++            {
++                auto it = std::find_if(
++                    labelHead.begin(), labelHead.end(),
++                    static_cast<int (*)(int)>(std::isdigit));
++                labelHeadView = std::string_view(
++                    labelHead.data(), std::distance(labelHead.begin(), it));
++            }
+             auto findProperty =
+                 labelMatch.find(static_cast<std::string>(labelHeadView));
+             if (findProperty == labelMatch.end())
+@@ -957,9 +971,17 @@ static void createSensorsCallback(
+                 }
+             }
+ 
++            std::string thresholdLabel = labelHead;
++            if (labelHead.starts_with("DIMM_TS"))
++            {
++                // All SBRMI DIMM thermal channels on a socket share the DIMM
++                // threshold policy from Entity Manager.
++                thresholdLabel = "DIMM";
++            }
++
+             std::vector<thresholds::Threshold> sensorThresholds;
+             if (!parseThresholdsFromConfig(*sensorData, sensorThresholds,
+-                                           &labelHead))
++                                           &thresholdLabel))
+             {
+                 lg2::error("error populating thresholds for '{NAME}'", "NAME",
+                            sensorNameSubStr);
+-- 
+2.45.2

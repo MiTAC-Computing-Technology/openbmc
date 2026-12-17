@@ -1,0 +1,62 @@
+From cc1482ae456ff8af87e722651200c8d5b474af99 Mon Sep 25 00:00:00 2001
+From: "sonata.tsai" <sonata.tsai@mitaccomputing.com>
+Date: Fri, 25 Sep 2026 16:06:10 +0800
+Subject: [PATCH] psuevent: do not deassert PSU events when the attribute is
+ unreadable
+
+
+PSUSubEvent polls PMBus hwmon alarm attributes and treats a read of 0 as
+"the fault cleared". When the PSU is pulled, the i2c device stops
+answering and every poll fails, so errCount climbs. Once it reaches
+warnAfterErrorCount, PSUSubEvent::handleResponse() calls updateValue(0),
+which is the normal deassert path. It cannot tell "the alarm bit reads 0"
+from "the device did not answer", so it clears assertState, logs the
+recovery message for the event (PowerSupplyRecovered,
+PowerSupplyPowerRestored, PowerSupplyFanRecovered or
+PowerSupplyPredictedFailureRecovered) and sets OperationalStatus
+Functional back to true, which bmcweb reports as Status.Health OK.
+
+With PollRate 5 in the PSU configuration, eventPollMs is 5000 and
+warnAfterErrorCount is 10, so the false recovery appears about 55 s after
+the PSU stops answering.
+
+Solution:
+Drop the updateValue(0) call from the read-error path. An attribute that
+cannot be read is not evidence that the fault went away, so keep the
+asserted state and let updateValue() deassert only on a successful read
+of 0. The "Failure to read event" journal entry is still emitted once.
+
+The genuine recovery path is unchanged. When the PSU is re-inserted the
+attribute becomes readable again and reports 0, and the existing two-step
+deassert in updateValue() clears asserts on the first poll and logs the
+recovery message on the second, about 10 s after insertion at PollRate 5.
+Reading a PMBus alarm attribute also clears the latched status bit in the
+kernel driver, so a stale latched fault does not block this.
+
+Known limitation: if an asserted attribute becomes permanently
+unreadable, the event stays asserted until psusensor restarts or the
+configuration is re-probed. For a PSU that was removed and not returned
+this is the intended result; proper presence detection, so that the
+PowerSupply inventory is removed on hot-removal, is tracked separately.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/psu/PSUEvent.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/psu/PSUEvent.cpp b/src/psu/PSUEvent.cpp
+index 3761625..bd9894a 100644
+--- a/src/psu/PSUEvent.cpp
++++ b/src/psu/PSUEvent.cpp
+@@ -278,7 +278,10 @@ void PSUSubEvent::handleResponse(const boost::system::error_code& err,
+         {
+             lg2::error("Failure to read event at '{PATH}'", "PATH", path);
+         }
+-        updateValue(0);
++        // Do not deassert the event here. An attribute that cannot be read,
++        // for example because the PSU was pulled out, is not evidence that
++        // the fault went away. Keep the asserted state and let updateValue()
++        // deassert only on a successful read of 0.
+         errCount++;
+     }
+     restartRead();

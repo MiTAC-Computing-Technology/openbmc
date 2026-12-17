@@ -1,0 +1,509 @@
+From 13bd2d4959459ce4e932c4a297edb6e222dcfc66 Mon Sep 17 00:00:00 2001
+From: "vincent.yen" <vincent.yen@mitaccomputing.com>
+Date: Mon, 16 Nov 2026 00:48:35 +0000
+Subject: [PATCH] bmc: support updating BMC/BIOS with a PLDM firmware package
+
+Until now the BMC updater only accepted a plain tarball image. Users
+who received firmware as a PLDM package (the industry-standard
+firmware package format) had to unpack it by hand before uploading.
+
+With this change you can upload the PLDM package directly, the same
+way you upload a normal image:
+
+- The updater checks the beginning of the uploaded file. If it is a
+  PLDM package, it finds the right firmware inside and unpacks it. If
+  it is not, it handles the file as a plain tarball, exactly as before.
+- The updater picks the firmware made for this target: the vendor must
+  be MiTAC (IANA 11183), and the package's compatible string must end
+  in ".BMC" or ".BIOS" to match the update target (e.g.
+  com.mitac.Hardware.G826Z5.BMC).
+- If the package is damaged, has no matching firmware, or its contents
+  are out of range, the update is rejected and an error is shown in the
+  log and in Redfish ("Failed to extract PLDM package").
+
+Existing tarball updates keep working as before.
+
+Internal changes:
+- pldm_package_util: add isPLDMPackage() and an
+  extractMatchingComponentImage() overload that takes a matcher
+  function for the compatible string. The old API is kept.
+- software_utils: add unTar() that unpacks a tarball from a memory
+  buffer.
+- meson: always build common/pldm and link it into the BMC updater.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ bmc/meson.build                   |   8 +-
+ bmc/software_utils.cpp            |  22 +++++-
+ bmc/software_utils.hpp            |  11 +++
+ bmc/update_manager.cpp            | 121 +++++++++++++++++++++++++++++-
+ common/meson.build                |   3 -
+ common/pldm/pldm_package_util.cpp |  58 ++++++++++----
+ common/pldm/pldm_package_util.hpp |  19 +++++
+ meson.build                       |  11 ++-
+ 8 files changed, 227 insertions(+), 26 deletions(-)
+
+diff --git a/bmc/meson.build b/bmc/meson.build
+index 1643027..dbc9e52 100644
+--- a/bmc/meson.build
++++ b/bmc/meson.build
+@@ -217,7 +217,9 @@ if get_option('software-update-dbus-interface').allowed()
+         'software_manager.cpp',
+         image_updater_sources,
+         software_common_sources,
+-        dependencies: [deps, ssl],
++        dependencies: [deps, ssl, libpldm_dep],
++        include_directories: common_include,
++        link_with: libpldmutil,
+         install: true,
+         install_dir: get_option('libexecdir') / 'phosphor-code-mgmt',
+     )
+@@ -234,7 +236,9 @@ executable(
+     image_updater_sources,
+     software_common_sources,
+     'item_updater_main.cpp',
+-    dependencies: [deps, ssl, boost_dep],
++    dependencies: [deps, ssl, boost_dep, libpldm_dep],
++    include_directories: common_include,
++    link_with: libpldmutil,
+     install: true,
+     install_dir: get_option('libexecdir') / 'phosphor-code-mgmt',
+ )
+diff --git a/bmc/software_utils.cpp b/bmc/software_utils.cpp
+index 38005cd..5be1e0e 100644
+--- a/bmc/software_utils.cpp
++++ b/bmc/software_utils.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include <phosphor-logging/lg2.hpp>
+ 
++#include <cstdio>
++#include <functional>
++
+ PHOSPHOR_LOG2_USING;
+ 
+ namespace phosphor::software::utils
+@@ -32,7 +35,8 @@ static bool writeToFile(int imageFd, FILE* outStream)
+     return true;
+ }
+ 
+-bool unTar(int imageFd, const std::string& extractDirPath)
++static bool unTar(const std::string& extractDirPath,
++                  const std::function<bool(FILE*)>& writer)
+ {
+     std::string tarCmd = "tar -xf - -C " + extractDirPath + " --no-same-owner";
+     info("Executing command: {CMD}", "CMD", tarCmd);
+@@ -43,7 +47,7 @@ bool unTar(int imageFd, const std::string& extractDirPath)
+         return false;
+     }
+ 
+-    if (!writeToFile(imageFd, outStream))
++    if (!writer(outStream))
+     {
+         error("Failed to write to file");
+         pclose(outStream);
+@@ -58,4 +62,18 @@ bool unTar(int imageFd, const std::string& extractDirPath)
+     return true;
+ }
+ 
++bool unTar(int imageFd, const std::string& extractDirPath)
++{
++    return unTar(extractDirPath, [imageFd](FILE* outStream) {
++        return writeToFile(imageFd, outStream);
++    });
++}
++
++bool unTar(const uint8_t* data, size_t size, const std::string& extractDirPath)
++{
++    return unTar(extractDirPath, [data, size](FILE* outStream) {
++        return fwrite(data, 1, size, outStream) == size;
++    });
++}
++
+ } // namespace phosphor::software::utils
+diff --git a/bmc/software_utils.hpp b/bmc/software_utils.hpp
+index 6d96b72..e822977 100644
+--- a/bmc/software_utils.hpp
++++ b/bmc/software_utils.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <cstddef>
++#include <cstdint>
+ #include <filesystem>
+ 
+ namespace phosphor::software::utils
+@@ -35,4 +37,13 @@ struct RemovablePath
+  */
+ bool unTar(int imageFd, const std::string& extractDirPath);
+ 
++/** @brief Untar the image from a memory buffer
++ *  @param[in] data - The tarball data.
++ *  @param[in] size - The size of the tarball data.
++ *  @param[in] extractDirPath - The destination directory for the untarred
++ * image.
++ *  @param[out] bool - The result of the untar operation.
++ */
++bool unTar(const uint8_t* data, size_t size, const std::string& extractDirPath);
++
+ } // namespace phosphor::software::utils
+diff --git a/bmc/update_manager.cpp b/bmc/update_manager.cpp
+index e445b42..41ab829 100644
+--- a/bmc/update_manager.cpp
++++ b/bmc/update_manager.cpp
+@@ -1,10 +1,14 @@
+ #include "update_manager.hpp"
+ 
++#include "common/pldm/pldm_package_util.hpp"
+ #include "item_updater.hpp"
+ #include "redfish_log.hpp"
+ #include "software_utils.hpp"
+ #include "version.hpp"
+ 
++#include <libpldm/firmware_update.h>
++#include <unistd.h>
++
+ #include <phosphor-logging/elog-errors.hpp>
+ #include <phosphor-logging/elog.hpp>
+ #include <phosphor-logging/lg2.hpp>
+@@ -12,6 +16,7 @@
+ #include <xyz/openbmc_project/Common/error.hpp>
+ #include <xyz/openbmc_project/Software/Image/error.hpp>
+ 
++#include <array>
+ #include <filesystem>
+ 
+ PHOSPHOR_LOG2_USING;
+@@ -41,6 +46,102 @@ void Manager::processImageFailed(sdbusplus::message::unix_fd image,
+                                        ActivationIntf::Activations::Invalid);
+ }
+ 
++namespace
++{
++
++constexpr uint32_t mitacVendorIANA = 11183;
++
++/** @brief Check whether the compatible suffix (the string after the last '.')
++ *         is one of the expected targets, e.g. com.mitac.Hardware.G826Z5.BMC
++ */
++bool compatibleMatchesTarget(const std::string& compatible,
++                             ItemUpdaterIntf::UpdaterType type)
++{
++    auto pos = compatible.rfind('.');
++    std::string suffix =
++        (pos == std::string::npos) ? compatible : compatible.substr(pos + 1);
++
++    switch (type)
++    {
++        case ItemUpdaterIntf::UpdaterType::BMC:
++            return suffix == "BMC";
++        case ItemUpdaterIntf::UpdaterType::BIOS:
++            return suffix == "BIOS";
++        case ItemUpdaterIntf::UpdaterType::ALL:
++            return suffix == "BMC" || suffix == "BIOS";
++    }
++    return false;
++}
++
++/** @brief Check whether the image supplied via fd is a PLDM package */
++bool isPLDMImage(int fd)
++{
++    std::array<uint8_t, PLDM_FWUP_UUID_LENGTH> header{};
++    auto nRead = pread(fd, header.data(), header.size(), 0);
++    if (nRead != static_cast<ssize_t>(header.size()))
++    {
++        return false;
++    }
++    return pldm_package_util::isPLDMPackage(header.data(), header.size());
++}
++
++/** @brief Extract the matching component image (tarball) of the PLDM package
++ *         into the extract dir
++ */
++bool unTarPLDMImage(sdbusplus::message::unix_fd image,
++                    ItemUpdaterIntf::UpdaterType type,
++                    const std::string& extractDirPath)
++{
++    size_t packageSize = 0;
++    auto package = pldm_package_util::mmapImagePackage(image, &packageSize);
++    if (package == nullptr)
++    {
++        error("Failed to map the PLDM package");
++        return false;
++    }
++
++    auto* packageData = static_cast<uint8_t*>(package.get());
++    auto packageParser =
++        pldm_package_util::parsePLDMPackage(packageData, packageSize);
++    if (packageParser == nullptr)
++    {
++        error("Failed to parse the PLDM package");
++        return false;
++    }
++
++    uint32_t componentOffset = 0;
++    size_t componentSize = 0;
++    std::string componentVersion;
++    if (pldm_package_util::extractMatchingComponentImage(
++            packageParser, mitacVendorIANA,
++            [type](const std::string& compatible) {
++                return compatibleMatchesTarget(compatible, type);
++            },
++            &componentOffset, &componentSize, componentVersion) != 0)
++    {
++        error("Failed to find a matching component in the PLDM package");
++        return false;
++    }
++
++    if (componentOffset > packageSize ||
++        componentSize > packageSize - componentOffset)
++    {
++        error(
++            "PLDM component image out of bounds: offset {OFFSET}, size {SIZE}, package size {PKG_SIZE}",
++            "OFFSET", componentOffset, "SIZE", componentSize, "PKG_SIZE",
++            packageSize);
++        return false;
++    }
++
++    info("Extracting PLDM component image version {VERSION}, size {SIZE}",
++         "VERSION", componentVersion, "SIZE", componentSize);
++
++    return softwareUtils::unTar(packageData + componentOffset, componentSize,
++                                extractDirPath);
++}
++
++} // namespace
++
+ bool verifyImagePurpose(Version::VersionPurpose purpose,
+                         ItemUpdaterIntf::UpdaterType type)
+ {
+@@ -95,8 +196,24 @@ auto Manager::processImage(sdbusplus::message::unix_fd image,
+     tmpDirPath = tmpDir;
+     softwareUtils::RemovablePath tmpDirToRemove(tmpDirPath);
+ 
+-    // Untar tarball into the tmp dir
+-    if (!softwareUtils::unTar(image, tmpDirPath.string()))
++    // Untar tarball into the tmp dir. The PLDM package carries the tarball as
++    // its component image.
++    if (isPLDMImage(image))
++    {
++        info("Image is a PLDM package");
++        if (!unTarPLDMImage(image, itemUpdater.type, tmpDirPath.string()))
++        {
++            error("Error occurred during PLDM package extraction");
++            processImageFailed(image, id);
++            report<SoftwareErrors::ImageFailure>(
++                ImageFail::FAIL("Failed to extract PLDM package"),
++                ImageFail::PATH(tmpDirPath.c_str()));
++            redfish::firmwareUpdateFailed(target, "(Undetected)",
++                                          "Failed to extract PLDM package");
++            co_return;
++        }
++    }
++    else if (!softwareUtils::unTar(image, tmpDirPath.string()))
+     {
+         error("Error occurred during untar");
+         processImageFailed(image, id);
+diff --git a/common/meson.build b/common/meson.build
+index e81d4ed..fd58b6c 100644
+--- a/common/meson.build
++++ b/common/meson.build
+@@ -1,6 +1,3 @@
+-
+-subdir('pldm')
+-
+ gpio_inc = include_directories('include')
+ 
+ libgpio_controller = static_library(
+diff --git a/common/pldm/pldm_package_util.cpp b/common/pldm/pldm_package_util.cpp
+index 25c53b2..9ecb6b4 100644
+--- a/common/pldm/pldm_package_util.cpp
++++ b/common/pldm/pldm_package_util.cpp
+@@ -15,6 +15,8 @@
+ #include <phosphor-logging/lg2.hpp>
+ #include <sdbusplus/message/native_types.hpp>
+ 
++#include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cstring>
+ #include <functional>
+@@ -125,8 +127,23 @@ std::unique_ptr<void, std::function<void(void*)>> mmapImagePackage(
+     return dataUnique;
+ }
+ 
+-bool fwDeviceIDRecordMatchesCompatible(const FirmwareDeviceIDRecord& record,
+-                                       const std::string& compatible)
++bool isPLDMPackage(const uint8_t* buf, size_t size)
++{
++    constexpr std::array<uint8_t, PLDM_FWUP_UUID_LENGTH> hdrIdentifierv1{
++        0xF0, 0x18, 0x87, 0x8C, 0xCB, 0x7D, 0x49, 0x43,
++        0x98, 0x00, 0xA0, 0x2F, 0x05, 0x9A, 0xCA, 0x02};
++
++    if (buf == nullptr || size < hdrIdentifierv1.size())
++    {
++        return false;
++    }
++
++    return std::equal(hdrIdentifierv1.begin(), hdrIdentifierv1.end(), buf);
++}
++
++bool fwDeviceIDRecordMatchesCompatible(
++    const FirmwareDeviceIDRecord& record,
++    const std::function<bool(const std::string&)>& compatibleMatcher)
+ {
+     Descriptors desc = std::get<3>(record);
+     if (desc.empty())
+@@ -150,8 +167,8 @@ bool fwDeviceIDRecordMatchesCompatible(const FirmwareDeviceIDRecord& record,
+     auto data = std::get<VendorDefinedDescriptorInfo>(v);
+ 
+     std::string actualCompatible = std::get<VendorDefinedDescriptorTitle>(data);
+-    info("Compatible: {COMPATIBLE}, FW Image: {ACTUAL}", "COMPATIBLE", compatible, "ACTUAL", actualCompatible);
+-    return compatible == actualCompatible;
++    info("FW Image Compatible: {ACTUAL}", "ACTUAL", actualCompatible);
++    return compatibleMatcher(actualCompatible);
+ }
+ 
+ bool fwDeviceIDRecordMatchesIANA(const FirmwareDeviceIDRecord& record,
+@@ -191,21 +208,22 @@ bool fwDeviceIDRecordMatchesIANA(const FirmwareDeviceIDRecord& record,
+     return actualIANA == vendorIANA;
+ }
+ 
+-bool fwDeviceIDRecordMatches(const FirmwareDeviceIDRecord& record,
+-                             uint32_t vendorIANA, const std::string& compatible)
++bool fwDeviceIDRecordMatches(
++    const FirmwareDeviceIDRecord& record, uint32_t vendorIANA,
++    const std::function<bool(const std::string&)>& compatibleMatcher)
+ {
+     return fwDeviceIDRecordMatchesIANA(record, vendorIANA) &&
+-           fwDeviceIDRecordMatchesCompatible(record, compatible);
++           fwDeviceIDRecordMatchesCompatible(record, compatibleMatcher);
+ }
+ 
+ ssize_t findMatchingDeviceDescriptorIndex(
+     const FirmwareDeviceIDRecords& records, uint32_t vendorIANA,
+-    const std::string& compatible)
++    const std::function<bool(const std::string&)>& compatibleMatcher)
+ {
+     for (size_t i = 0; i < records.size(); i++)
+     {
+         const FirmwareDeviceIDRecord& record = records[i];
+-        if (fwDeviceIDRecordMatches(record, vendorIANA, compatible))
++        if (fwDeviceIDRecordMatches(record, vendorIANA, compatibleMatcher))
+         {
+             return (ssize_t)i;
+         }
+@@ -218,19 +236,33 @@ int extractMatchingComponentImage(
+     const std::string& compatible, uint32_t vendorIANA,
+     uint32_t* componentOffsetOut, size_t* componentSizeOut,
+     std::string& componentVersionOut)
++{
++    info("Compatible: {COMPATIBLE}", "COMPATIBLE", compatible);
++    return extractMatchingComponentImage(
++        packageParser, vendorIANA,
++        [&compatible](const std::string& actualCompatible) {
++            return compatible == actualCompatible;
++        },
++        componentOffsetOut, componentSizeOut, componentVersionOut);
++}
++
++int extractMatchingComponentImage(
++    const std::shared_ptr<PackageParser>& packageParser, uint32_t vendorIANA,
++    const std::function<bool(const std::string&)>& compatibleMatcher,
++    uint32_t* componentOffsetOut, size_t* componentSizeOut,
++    std::string& componentVersionOut)
+ {
+     const FirmwareDeviceIDRecords& fwDeviceIdRecords =
+         packageParser->getFwDeviceIDRecords();
+ 
+     // find fw descriptor matching vendor iana and compatible
+     ssize_t deviceDescriptorIndex = findMatchingDeviceDescriptorIndex(
+-        fwDeviceIdRecords, vendorIANA, compatible);
++        fwDeviceIdRecords, vendorIANA, compatibleMatcher);
+ 
+     if (deviceDescriptorIndex < 0)
+     {
+-        error(
+-            "did not find a matching device descriptor for {IANA}, {COMPATIBLE}",
+-            "IANA", lg2::hex, vendorIANA, "COMPATIBLE", compatible);
++        error("did not find a matching device descriptor for {IANA}", "IANA",
++              lg2::hex, vendorIANA);
+         return EXIT_FAILURE;
+     }
+ 
+diff --git a/common/pldm/pldm_package_util.hpp b/common/pldm/pldm_package_util.hpp
+index 4b544c2..ade4734 100644
+--- a/common/pldm/pldm_package_util.hpp
++++ b/common/pldm/pldm_package_util.hpp
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
++#include <string>
+ 
+ using namespace pldm::fw_update;
+ 
+@@ -30,6 +31,11 @@ int readImagePackage(FILE* file, uint8_t* packageData, size_t packageSize);
+ std::unique_ptr<void, std::function<void(void*)>> mmapImagePackage(
+     sdbusplus::message::unix_fd image, size_t* sizeOut);
+ 
++// @param buf           pointer to the image data
++// @param size          size of 'buf'
++// @returns             true if 'buf' starts with the PLDM package header UUID
++bool isPLDMPackage(const uint8_t* buf, size_t size);
++
+ // @param packageParser          PackageParser instance
+ // @param compatible             'compatible' string of device
+ // @param vendorIANA             vendor iana of device
+@@ -43,4 +49,17 @@ int extractMatchingComponentImage(
+     uint32_t* componentOffsetOut, size_t* componentSizeOut,
+     std::string& componentVersionOut);
+ 
++// @param packageParser          PackageParser instance
++// @param vendorIANA             vendor iana of device
++// @param compatibleMatcher      returns true if the package compatible matches
++// @param componentOffsetOut     function returns offset of component image
++// @param componentSizeOut       function returns size of component image
++// @param componentVersionOut    function returns version of component image
++// @returns                      0 on success
++int extractMatchingComponentImage(
++    const std::shared_ptr<PackageParser>& packageParser, uint32_t vendorIANA,
++    const std::function<bool(const std::string&)>& compatibleMatcher,
++    uint32_t* componentOffsetOut, size_t* componentSizeOut,
++    std::string& componentVersionOut);
++
+ } // namespace pldm_package_util
+diff --git a/meson.build b/meson.build
+index f1a5428..e471d5d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -64,10 +64,15 @@ systemd_system_unit_dir = systemd.get_variable('systemdsystemunitdir')
+ 
+ build_tests = get_option('tests')
+ 
+-subdir('bmc')
+-
+ common_include = include_directories('.')
+ 
++# The BMC updater also accepts PLDM packages, so the PLDM package utility is
++# always built.
++libpldm_dep = dependency('libpldm')
++subdir('common/pldm')
++
++subdir('bmc')
++
+ common_build = build_tests.allowed() or get_option('bios-software-update').allowed() or get_option(
+     'i2cvr-software-update',
+ ).allowed() or get_option(
+@@ -77,8 +82,6 @@ common_build = build_tests.allowed() or get_option('bios-software-update').allow
+ ).allowed()
+ 
+ if common_build
+-    libpldm_dep = dependency('libpldm')
+-
+     libgpiod = dependency(
+         'libgpiodcxx',
+         default_options: ['bindings=cxx'],
+-- 
+2.43.0
+

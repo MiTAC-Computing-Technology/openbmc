@@ -74,13 +74,18 @@ ASSERT_FUNCTION_EXIST()
     fi
 }
 
+is_valid_mac()
+{
+    # Unicast, not all-zero, colon-separated hex.
+    [[ "$1" =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || return 1
+    [[ "${1,,}" != "00:00:00:00:00:00" ]] || return 1
+    (( (0x${1:0:2} & 0x01) == 0 ))
+}
+
 update_mac()
 {
-    log_oem_redfish_event \
-        "Attemp to update $2 from setting $1." \
-        6 3 \
-        "OpenBMC.0.1.MiOBMC" \
-        "" ""
+    # The U-Boot env always holds the FRU MAC. A MAC set through Redfish or
+    # IPMI is kept in the systemd .network file, which factory reset removes.
     get_mac_addr_from_fru $1 MACADDR
     if [ $? == 0 ]; then
         refresh-uboot-arg $2 "$MACADDR"

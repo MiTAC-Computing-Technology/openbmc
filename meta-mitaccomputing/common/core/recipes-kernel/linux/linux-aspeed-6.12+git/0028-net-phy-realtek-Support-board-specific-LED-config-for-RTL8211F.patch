@@ -1,0 +1,68 @@
+From a907b099863c26c18261e581b27d943e34b4744d Mon Sep 17 00:00:00 2001
+From: "sonata.tsai" <sonata.tsai@mitaccomputing.com>
+Date: Thu, 1 Oct 2026 20:43:21 -0400
+Subject: [PATCH] net: phy: realtek: Support board-specific LED config for
+ RTL8211F
+
+Add an optional "realtek,led-config" device tree property and write it
+to the LED Configuration Register in rtl8211f_config_init(), so the
+kernel applies the board's LED setting on every PHY init.
+
+Upstream-Status: Inappropriate [Board-specific workaround]
+Signed-off-by: sonata.tsai <sonata.tsai@mitaccomputing.com>
+---
+ drivers/net/phy/realtek.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/drivers/net/phy/realtek.c b/drivers/net/phy/realtek.c
+index 8ce5705..9bb6050 100644
+--- a/drivers/net/phy/realtek.c
++++ b/drivers/net/phy/realtek.c
+@@ -107,6 +107,8 @@ struct rtl821x_priv {
+ 	u16 phycr1;
+ 	u16 phycr2;
+ 	bool has_phycr2;
++	u32 ledcr;
++	bool has_ledcr;
+ 	struct clk *clk;
+ };
+ 
+@@ -155,6 +157,18 @@ static int rtl821x_probe(struct phy_device *phydev)
+ 			priv->phycr2 &= ~RTL8211F_CLKOUT_EN;
+ 	}
+ 
++	/* Optional board-specific LED Configuration Register (page 0xd04,
++	 * reg 0x10) value, for boards whose bootloader does not program it.
++	 */
++	if (!of_property_read_u32(dev->of_node, "realtek,led-config",
++				  &priv->ledcr)) {
++		if (priv->ledcr > U16_MAX)
++			return dev_err_probe(dev, -EINVAL,
++					     "invalid realtek,led-config 0x%x\n",
++					     priv->ledcr);
++		priv->has_ledcr = true;
++	}
++
+ 	phydev->priv = priv;
+ 
+ 	return 0;
+@@ -384,6 +398,16 @@ static int rtl8211f_config_init(struct phy_device *phydev)
+ 		return ret;
+ 	}
+ 
++	if (priv->has_ledcr) {
++		ret = phy_write_paged(phydev, 0xd04, RTL8211F_LEDCR,
++				      priv->ledcr);
++		if (ret < 0) {
++			dev_err(dev, "LED configuration failed: %pe\n",
++				ERR_PTR(ret));
++			return ret;
++		}
++	}
++
+ 	switch (phydev->interface) {
+ 	case PHY_INTERFACE_MODE_RGMII:
+ 		val_txdly = 0;
+-- 
+2.34.1
+

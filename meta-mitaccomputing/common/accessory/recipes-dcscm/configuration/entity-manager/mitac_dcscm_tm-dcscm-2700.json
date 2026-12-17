@@ -15,13 +15,13 @@
           "Direction": "greater than",
           "Name": "upper critical",
           "Severity": 1,
-          "Value": 45
+          "Value": 65
         },
         {
           "Direction": "greater than",
           "Name": "upper non critical",
           "Severity": 0,
-          "Value": 42
+          "Value": 55
         },
         {
           "Direction": "less than",

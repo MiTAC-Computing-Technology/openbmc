@@ -420,12 +420,28 @@ void MCTPBridge::updateRoutingTableWdt(boost::asio::steady_timer& timer) {
             lg2::error("MCTPBridge::updateRoutingTableWdt failed with max attempts.");
         }
 
+        this->retryEndpointMessageTypes();
+
         timer.expires_after(std::chrono::seconds(5));
         timer.async_wait([&](const boost::system::error_code& error) {
             if (error != boost::asio::error::operation_aborted) {
                 updateRoutingTableWdt(timer);
             }
         });
+    }
+}
+
+void MCTPBridge::retryEndpointMessageTypes() {
+    std::lock_guard<std::mutex> guard(_EPMutex);
+    for (MCTPEndPoint* ep : _endpoints) {
+        // Each call returns false until a retry is due and succeeds.
+        if (!ep->retryMessageSupportIfDue())
+            continue;
+        if ((this->getEndpointManager() != nullptr) && (this->getEndpointManager()->bindDriver(ep) > 0)) {
+            lg2::info("Net {NET} EId {BEID}: Bound drivers for {EID} after retrying its message types.", "NET", this->getNet(), "BEID", this->getEId(), "EID", ep->getEId());
+        } else {
+            lg2::warning("Net {NET} EId {BEID}: Failed to bind driver for {EID}.", "NET", this->getNet(), "BEID", this->getEId(), "EID", ep->getEId());
+        }
     }
 }
 

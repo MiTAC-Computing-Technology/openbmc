@@ -1,0 +1,30 @@
+From 165bc05a7f4b53ed90ad697ebe470607f019c0d4 Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Tue, 10 Nov 2026 09:50:19 +0000
+Subject: [PATCH 1/1] intel-ipmi-oem: Add Set Payload and Set BIOS Feature
+ Capability to allow list.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ ipmi-allowlist.conf | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ipmi-allowlist.conf b/ipmi-allowlist.conf
+index d1e4e9c..496b899 100644
+--- a/ipmi-allowlist.conf
++++ b/ipmi-allowlist.conf
+@@ -302,9 +302,9 @@
+ 0x30:0xcd:0xff7f   //<Intel General Application>:<Get Switch Collection Information>
+ 0x30:0xd0:0xff7f   //<Intel General Application>:<Get NVMe Drive Data>
+ 0x30:0xd1:0xff7f   //<Intel General Application>:<HSBP Statistics>
+-0x30:0xd3:0x0000   //<Intel General Application>:<Set BIOS Feature Capability>
++0x30:0xd3:0x8100   //<Intel General Application>:<Set BIOS Feature Capability>
+ 0x30:0xd4:0xff7f   //<Intel General Application>:<Get BIOS Capsule (OOB Update)>
+-0x30:0xd5:0x0000   //<Intel General Application>:<Set Payload>
++0x30:0xd5:0x8100   //<Intel General Application>:<Set Payload>
+ 0x30:0xd6:0xff7f   //<Intel General Application>:<Get Payload>
+ 0x30:0xd7:0x0000   //<Intel General Application>:<Set BIOS Password Hash Info>
+ 0x30:0xd8:0x0000   //<Intel General Application>:<Get Stored BIOS Password>
+-- 
+2.43.0
+

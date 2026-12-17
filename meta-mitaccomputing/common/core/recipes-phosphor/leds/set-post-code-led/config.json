@@ -1,0 +1,89 @@
+{
+  "backend": "auto",
+  "debug": false,
+  "clear_on_power_on": true,
+  "leds": [
+    {
+      "bit": 0,
+      "name": "bmc:green:post_code_0",
+      "active_low": false
+    },
+    {
+      "bit": 1,
+      "name": "bmc:green:post_code_1",
+      "active_low": false
+    },
+    {
+      "bit": 2,
+      "name": "bmc:green:post_code_2",
+      "active_low": false
+    },
+    {
+      "bit": 3,
+      "name": "bmc:green:post_code_3",
+      "active_low": false
+    },
+    {
+      "bit": 4,
+      "name": "bmc:amber:post_code_4",
+      "active_low": false
+    },
+    {
+      "bit": 5,
+      "name": "bmc:amber:post_code_5",
+      "active_low": false
+    },
+    {
+      "bit": 6,
+      "name": "bmc:amber:post_code_6",
+      "active_low": false
+    },
+    {
+      "bit": 7,
+      "name": "bmc:amber:post_code_7",
+      "active_low": false
+    }
+  ],
+  "gpios": [
+    {
+      "bit": 0,
+      "name": "post-code-0",
+      "active_low": false
+    },
+    {
+      "bit": 1,
+      "name": "post-code-1",
+      "active_low": false
+    },
+    {
+      "bit": 2,
+      "name": "post-code-2",
+      "active_low": false
+    },
+    {
+      "bit": 3,
+      "name": "post-code-3",
+      "active_low": false
+    },
+    {
+      "bit": 4,
+      "name": "post-code-4",
+      "active_low": false
+    },
+    {
+      "bit": 5,
+      "name": "post-code-5",
+      "active_low": false
+    },
+    {
+      "bit": 6,
+      "name": "post-code-6",
+      "active_low": false
+    },
+    {
+      "bit": 7,
+      "name": "post-code-7",
+      "active_low": false
+    }
+  ]
+}

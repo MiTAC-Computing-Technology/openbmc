@@ -1,0 +1,642 @@
+From 60b643539dcc5910a65b91d5e0b26ff89423e705 Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Tue, 27 Oct 2026 07:29:21 +0000
+Subject: [PATCH 1/1] Kernel: Support the driver for M810Z6 CPLDs.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ drivers/hwmon/Makefile          |   1 +
+ drivers/hwmon/mic-cpld-m810z6.c | 531 ++++++++++++++++++++++++++++++++
+ drivers/hwmon/mic-cpld-m810z6.h |  70 +++++
+ 3 files changed, 602 insertions(+)
+ create mode 100644 drivers/hwmon/mic-cpld-m810z6.c
+ create mode 100644 drivers/hwmon/mic-cpld-m810z6.h
+
+diff --git a/drivers/hwmon/Makefile b/drivers/hwmon/Makefile
+index 523082147c0c..5f09870f07c4 100644
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -165,6 +165,7 @@ obj-$(CONFIG_SENSORS_MCP3021)	+= mcp3021.o
+ obj-$(CONFIG_SENSORS_TC654)	+= tc654.o
+ obj-$(CONFIG_SENSORS_TPS23861)	+= tps23861.o
+ obj-$(CONFIG_SENSORS_MIC_CPLD_4826)  += mic-cpld-4826.o
++obj-$(CONFIG_SENSORS_MIC_CPLD_M810Z6)	+= mic-cpld-m810z6.o
+ obj-$(CONFIG_SENSORS_MLXREG_FAN) += mlxreg-fan.o
+ obj-$(CONFIG_SENSORS_MENF21BMC_HWMON) += menf21bmc_hwmon.o
+ obj-$(CONFIG_SENSORS_MR75203)	+= mr75203.o
+diff --git a/drivers/hwmon/mic-cpld-m810z6.c b/drivers/hwmon/mic-cpld-m810z6.c
+new file mode 100644
+index 000000000000..1aea121da9ed
+--- /dev/null
++++ b/drivers/hwmon/mic-cpld-m810z6.c
+@@ -0,0 +1,531 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include "mic-cpld-m810z6.h"
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/slab.h>
++#include <linux/i2c.h>
++#include <linux/hwmon.h>
++#include <linux/hwmon-sysfs.h>
++#include <linux/err.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/thermal.h>
++
++static int mic_cpld_m810z6_write(struct device *dev,
++				 enum hwmon_sensor_types type, u32 attr,
++				 int channel, long val);
++
++/*
++ * Support of thermal_cooling_device
++ */
++
++static int cpld_pwm_get_max_state(struct thermal_cooling_device *cdev,
++				  unsigned long *state)
++{
++	struct cpld_pwm_port *port = cdev->devdata;
++
++	*state = port->num_levels - 1;
++	return 0;
++}
++
++static int cpld_pwm_get_cur_state(struct thermal_cooling_device *cdev,
++				  unsigned long *state)
++{
++	struct cpld_pwm_port *port = cdev->devdata;
++	*state = port->cur_state;
++	return 0;
++}
++
++static int cpld_pwm_set_cur_state(struct thermal_cooling_device *cdev,
++				  unsigned long state)
++{
++	struct cpld_pwm_port *port = cdev->devdata;
++	struct mic_cpld_m810z6_data *priv = port->priv;
++	u32 pwm_val;
++	int ret;
++
++	if (state >= port->num_levels)
++		return -EINVAL;
++
++	pwm_val = port->cooling_levels[state];
++
++	ret = mic_cpld_m810z6_write(&priv->client->dev, hwmon_pwm,
++				    hwmon_pwm_input, port->channel, pwm_val);
++	if (ret < 0)
++		return ret;
++
++	port->cur_state = state;
++	dev_dbg(&priv->client->dev,
++		"PWM channel %d set to level %lu (PWM: %u)\n", port->channel,
++		state, pwm_val);
++
++	return 0;
++}
++
++static const struct thermal_cooling_device_ops cpld_cooling_ops = {
++	.get_max_state = cpld_pwm_get_max_state,
++	.get_cur_state = cpld_pwm_get_cur_state,
++	.set_cur_state = cpld_pwm_set_cur_state,
++};
++
++/*
++ * Support of CPLD Device Unique ID & Firmware Information
++ */
++
++static ssize_t fw_version_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	const u8 PDB_REG_FW_VER_HIGH = 0x00;
++	const u8 PDB_REG_FW_VER_LOW = 0x01;
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	int high, low = 0;
++
++	switch (data->chip_id) {
++	case CPLD_PDB:
++		mutex_lock(&data->lock);
++		high = i2c_smbus_read_byte_data(data->client,
++						PDB_REG_FW_VER_HIGH);
++		low = i2c_smbus_read_byte_data(data->client,
++					       PDB_REG_FW_VER_LOW);
++		mutex_unlock(&data->lock);
++
++		if (high < 0 || low < 0)
++			return -EIO;
++		break;
++	default:
++		dev_err(dev, "Unable to get firmware version.\n");
++		break;
++	}
++
++	return sysfs_emit(buf, "v%d.%02d\n", high, low);
++}
++
++static int get_unique_id(struct device *dev)
++{
++	const u16 unique_id = 0x8100;
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	switch (data->chip_id) {
++	case CPLD_PDB:
++		// Seems no unique_id defined in specification. Here using 0x8100 (M810) to represent the PDB board.
++		return unique_id;
++	default:
++		dev_err(dev, "Not supported chipid.\n");
++		break;
++	}
++	return -1;
++}
++
++static ssize_t unique_id_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	u16 unique_id;
++	int ret = get_unique_id(dev);
++	if (ret < 0)
++		return ret;
++
++	unique_id = (u16)ret;
++	return sysfs_emit(buf, "0x%04x\n", unique_id);
++}
++
++static ssize_t node_id_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	return sysfs_emit(buf, "%d\n", data->node_id);
++}
++
++static DEVICE_ATTR_RO(fw_version);
++static DEVICE_ATTR_RO(unique_id);
++static DEVICE_ATTR_RO(node_id);
++
++static struct attribute *cpld_attrs[] = {
++	&dev_attr_fw_version.attr,
++	&dev_attr_unique_id.attr,
++	&dev_attr_node_id.attr,
++	NULL,
++};
++
++static const struct attribute_group cpld_attr_group = {
++	.attrs = cpld_attrs,
++};
++
++/*
++ * Support of GPIO Access
++ */
++
++static int get_reg_id(struct gpio_chip *gc, unsigned int offset)
++{
++	struct device *dev = gc->parent;
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	u8 port_num = offset / 8;
++	struct GPIO_DEF_ENTRY gpio_cfg = (data->gpio_cfg)[port_num];
++	return gpio_cfg.reg_id;
++}
++
++static int cpld_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
++{
++	struct device *dev = gc->parent;
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	u8 port_num = offset / 8;
++	u8 port_offset = offset % 8;
++	struct GPIO_DEF_ENTRY gpio_cfg = data->gpio_cfg[port_num];
++	if ((gpio_cfg.output_mask & BIT(port_offset)) != 0)
++		return GPIO_LINE_DIRECTION_OUT;
++	else
++		return GPIO_LINE_DIRECTION_IN;
++}
++
++static int cpld_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct mic_cpld_m810z6_data *data = gpiochip_get_data(gc);
++	int ret;
++	u8 reg_id = get_reg_id(gc, offset);
++	u8 port_offset = offset % 8;
++
++	mutex_lock(&data->lock);
++	ret = i2c_smbus_read_byte_data(data->client, reg_id);
++	mutex_unlock(&data->lock);
++
++	if (ret < 0)
++		return ret;
++
++	return !!(ret & BIT(port_offset));
++}
++
++static void cpld_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
++{
++	struct mic_cpld_m810z6_data *data = gpiochip_get_data(gc);
++	int ret;
++
++	u8 reg_id = get_reg_id(gc, offset);
++	u8 port_offset = offset % 8;
++
++	mutex_lock(&data->lock);
++	ret = i2c_smbus_read_byte_data(data->client, reg_id);
++	if (ret >= 0) {
++		if (value)
++			ret |= BIT(port_offset);
++		else
++			ret &= ~BIT(port_offset);
++
++		i2c_smbus_write_byte_data(data->client, reg_id, ret);
++	}
++	mutex_unlock(&data->lock);
++}
++
++static int cpld_gpio_direction_output(struct gpio_chip *gc, unsigned int offset,
++				      int value)
++{
++	cpld_gpio_set(gc, offset, value);
++	return 0;
++}
++
++/*
++ * Support of HWMON 
++ */
++
++static int mic_cpld_m810z6_read(struct device *dev,
++				enum hwmon_sensor_types type, u32 attr,
++				int channel, long *val)
++{
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	struct i2c_client *client = data->client;
++	int reg, ret;
++
++	switch (type) {
++	case hwmon_pwm:
++		if (attr == hwmon_pwm_input) {
++			reg = (2 * data->node_id) + REG_PWM(channel);
++			ret = i2c_smbus_read_byte_data(client, reg);
++			if (ret < 0)
++				return ret;
++
++			long pwm = ret;
++			*val = pwm;
++			return 0;
++		}
++		break;
++
++	case hwmon_fan:
++
++		if (attr == hwmon_fan_input) {
++			if (channel <= MAX_TACH_CHANNELS) {
++				reg = (4 * data->node_id) + REG_TACH(channel);
++			} else {
++				return -EINVAL;
++			}
++
++			ret = i2c_smbus_read_byte_data(client, reg);
++			if (ret < 0)
++				return ret;
++
++			*val = ret * TACH_RPM_PER_COUNT;
++			return 0;
++		}
++		break;
++
++	default:
++		break;
++	}
++	return -EOPNOTSUPP;
++}
++
++static int mic_cpld_m810z6_write(struct device *dev,
++				 enum hwmon_sensor_types type, u32 attr,
++				 int channel, long val)
++{
++	struct mic_cpld_m810z6_data *data = dev_get_drvdata(dev);
++	struct i2c_client *client = data->client;
++	int reg;
++
++	switch (type) {
++	case hwmon_pwm:
++		if (attr == hwmon_pwm_input) {
++			if (val < 0 || val > 255)
++				return -EINVAL;
++			reg = (2 * data->node_id) + REG_PWM(channel);
++			long pwm = val;
++			return i2c_smbus_write_byte_data(client, reg, pwm);
++		}
++		break;
++	default:
++		break;
++	}
++	return -EOPNOTSUPP;
++}
++
++static umode_t mic_cpld_m810z6_is_visible(const void *drvdata,
++					  enum hwmon_sensor_types type,
++					  u32 attr, int channel)
++{
++	switch (type) {
++	case hwmon_pwm:
++		if (attr == hwmon_pwm_input && channel >= 0 &&
++		    channel < MAX_PWM_CHANNELS)
++			return 0644; // RW
++		break;
++	case hwmon_fan:
++		if (attr == hwmon_fan_input) {
++			if ((channel >= 0 && channel < MAX_TACH_CHANNELS))
++				return 0444; // RO
++		}
++		break;
++	default:
++		break;
++	}
++	return 0;
++}
++
++static const u32 mic_cpld_m810z6_pwm_config[] = { HWMON_PWM_INPUT, // pwm1
++						  HWMON_PWM_INPUT, // pwm2
++						  0 };
++
++static const u32 mic_cpld_m810z6_fan_config[] = { HWMON_F_INPUT, // fan1 (idx 0)
++						  HWMON_F_INPUT, // fan2 (idx 1)
++						  HWMON_F_INPUT, // fan3 (idx 2)
++						  HWMON_F_INPUT, // fan4 (idx 3)
++						  0 };
++
++static const struct hwmon_channel_info pwm_channel = {
++	.type = hwmon_pwm,
++	.config = mic_cpld_m810z6_pwm_config,
++};
++
++static const struct hwmon_channel_info fan_channel = {
++	.type = hwmon_fan,
++	.config = mic_cpld_m810z6_fan_config,
++};
++
++static const struct hwmon_channel_info *mic_cpld_m810z6_info[] = { &pwm_channel,
++								   &fan_channel,
++								   NULL };
++
++static const struct hwmon_ops mic_cpld_m810z6_hwmon_ops = {
++	.is_visible = mic_cpld_m810z6_is_visible,
++	.read = mic_cpld_m810z6_read,
++	.write = mic_cpld_m810z6_write,
++};
++
++static const struct hwmon_chip_info mic_cpld_m810z6_chip_info = {
++	.ops = &mic_cpld_m810z6_hwmon_ops,
++	.info = mic_cpld_m810z6_info,
++};
++
++static const struct i2c_device_id mic_cpld_m810z6_id[] = {
++	{ "mic_cpld_m810z6", FAN_CTRL_ONLY },
++	{ "cpld-m810z6-pdb", CPLD_PDB },
++	{}
++};
++
++static const struct of_device_id cpld_of_match[] = {
++	{ .compatible = "mic,cpld-m810z6-pdb", .data = (void *)CPLD_PDB },
++	{}
++};
++
++static int init_mic_cpld_m810z6_data(struct mic_cpld_m810z6_data *data,
++				     enum chips chip_id)
++{
++	if (!data)
++		return -ENOMEM;
++
++	data->chip_id = chip_id;
++	// GPIO setting
++	data->gpio_cfg = NULL;
++	data->gpio_port_num = 0;
++	// HWMON Setting
++	data->enable_hwmon = false;
++
++	switch (data->chip_id) {
++	case CPLD_PDB:
++		data->gpio_cfg =
++			(struct GPIO_DEF_ENTRY *)mic_cpld_m810z6_pdb_gpio_cfg;
++		data->gpio_port_num = ARRAY_SIZE(mic_cpld_m810z6_pdb_gpio_cfg);
++		data->enable_hwmon = true;
++		break;
++	default:
++		// Only support report of version information.
++		break;
++	}
++	return 0;
++}
++
++static int mic_cpld_m810z6_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct mic_cpld_m810z6_data *data;
++	struct device *hwmon_dev;
++	struct device_node *child;
++	int ret;
++	enum chips chip_id;
++
++	data = devm_kzalloc(dev, sizeof(struct mic_cpld_m810z6_data),
++			    GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	data->client = client;
++	mutex_init(&data->lock);
++	i2c_set_clientdata(client, data);
++
++	ret = devm_device_add_group(dev, &cpld_attr_group);
++	if (ret) {
++		dev_err(dev, "Failed to create sysfs group\n");
++		return ret;
++	}
++
++	if (dev->of_node) {
++		chip_id = (uintptr_t)of_device_get_match_data(dev);
++
++	} else {
++		chip_id = i2c_match_id(mic_cpld_m810z6_id, client)->driver_data;
++	}
++
++	init_mic_cpld_m810z6_data(data, chip_id);
++
++	if (data->gpio_cfg) {
++		data->gpio_chip.ngpio = 8 * data->gpio_port_num;
++		data->gpio_chip.label = "cpld-m810z6-gpio";
++		data->gpio_chip.parent = dev;
++		data->gpio_chip.owner = THIS_MODULE;
++		data->gpio_chip.get_direction = cpld_gpio_get_direction;
++		data->gpio_chip.direction_output = cpld_gpio_direction_output;
++		data->gpio_chip.get = cpld_gpio_get;
++		data->gpio_chip.set = cpld_gpio_set;
++
++		data->gpio_chip.base = -1;
++		data->gpio_chip.can_sleep = true;
++		data->gpio_chip.fwnode = dev_fwnode(dev);
++		ret = devm_gpiochip_add_data(dev, &data->gpio_chip, data);
++		if (ret) {
++			dev_err(dev, "Failed to add gpiochip\n");
++			return ret;
++		}
++	}
++
++	if (data->enable_hwmon) {
++		hwmon_dev = devm_hwmon_device_register_with_info(
++			dev, "mic_cpld_m810z6_hwmon", data,
++			&mic_cpld_m810z6_chip_info, NULL);
++		if (IS_ERR(hwmon_dev)) {
++			dev_err(dev, "Failed to register hwmon device\n");
++			return PTR_ERR(hwmon_dev);
++		}
++
++		for_each_child_of_node(dev->of_node, child) {
++			u32 reg;
++
++			if (!of_node_name_prefix(child, "pwm"))
++				continue;
++
++			ret = of_property_read_u32(child, "reg", &reg);
++			if (ret || reg >= MAX_PWM_CHANNELS)
++				continue;
++
++			struct cpld_pwm_port *port = &data->pwm_ports[reg];
++			port->priv = data;
++			port->channel = reg;
++
++			int prop_len = of_property_count_u32_elems(
++				child, "cooling-levels");
++			if (prop_len > 0) {
++				port->num_levels = prop_len;
++				port->cooling_levels = devm_kcalloc(
++					dev, prop_len, sizeof(u32), GFP_KERNEL);
++
++				if (!port->cooling_levels) {
++					of_node_put(child);
++					return -ENOMEM;
++				}
++
++				of_property_read_u32_array(child,
++							   "cooling-levels",
++							   port->cooling_levels,
++							   prop_len);
++
++				port->cdev =
++					devm_thermal_of_cooling_device_register(
++						dev, child, child->name, port,
++						&cpld_cooling_ops);
++				i if (IS_ERR(port->cdev))
++				{
++					dev_err(dev,
++						"Failed to register cooling device for PWM %d\n",
++						reg);
++					of_node_put(child);
++					return PTR_ERR(port->cdev);
++				}
++
++				cpld_pwm_set_cur_state(port->cdev, 1);
++			}
++		}
++	}
++
++	data->node_id_gpio = devm_gpiod_get(dev, "node-id", GPIOD_IN);
++	if (IS_ERR(data->node_id_gpio)) {
++		dev_err(dev, "Failed to get node-id-gpio: %ld\n",
++			PTR_ERR(data->node_id_gpio));
++		return PTR_ERR(data->node_id_gpio);
++	}
++
++	data->node_id = gpiod_get_value(data->node_id_gpio);
++	dev_info(dev, "Driver registered successfully\n");
++	return 0;
++}
++
++MODULE_DEVICE_TABLE(i2c, mic_cpld_m810z6_id);
++MODULE_DEVICE_TABLE(of, cpld_of_match);
++
++static struct i2c_driver mic_cpld_m810z6_driver = {
++	 .driver = {
++		 .name = "mic_cpld_m810z6",
++		 .of_match_table = cpld_of_match,
++	 },
++	 .probe = mic_cpld_m810z6_probe,
++	 .id_table = mic_cpld_m810z6_id,
++};
++
++module_i2c_driver(mic_cpld_m810z6_driver);
++
++MODULE_AUTHOR("MiTAC-Computing");
++MODULE_DESCRIPTION("Simple CPLD Driver for M810z6 CPLDs");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/hwmon/mic-cpld-m810z6.h b/drivers/hwmon/mic-cpld-m810z6.h
+new file mode 100644
+index 000000000000..ff9aeee60401
+--- /dev/null
++++ b/drivers/hwmon/mic-cpld-m810z6.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/types.h>
++#include <linux/mutex.h>
++#include <linux/gpio/driver.h>
++#include <linux/gpio/consumer.h>
++
++#define REG_PWM(ch) (0x32 + (ch))
++#define REG_TACH(ch) (0x36 + (ch))
++#define TACH_RPM_PER_COUNT 380
++
++#define MAX_PWM_CHANNELS 2
++#define MAX_TACH_CHANNELS 8
++#define MAX_COOLING_LEVEL 5
++
++enum chips {
++	FAN_CTRL_ONLY,
++	CPLD_PDB,
++};
++
++struct GPIO_DEF_ENTRY {
++	u8 reg_id;
++	u8 output_mask;
++	u8 input_mask;
++};
++
++// For M810z6-Z5 PDB CPLD
++const struct GPIO_DEF_ENTRY mic_cpld_m810z6_pdb_gpio_cfg[] = {
++	{ 0x10, 0x00, 0x0F },	// PSU1 Status
++	{ 0x11, 0x00, 0x0F },	// PSU2 Status
++	{ 0x20, 0x00, 0x0F },	// Node1 Status
++	{ 0x21, 0x00, 0x0F },	// Node2 Status
++	{ 0x30, 0x00, 0x0F },	// FAN Present Status
++	{ 0x31, 0x00, 0x0F },	// FAN Status LED
++	{ 0x40, 0x03, 0x00 },	// Master/Slave Select
++	{ 0x41, 0x03, 0x00 },	// Node1 Reset
++	{ 0x42, 0x03, 0x00 },	// Node2 Reset
++	{ 0x43, 0x11, 0x00 },	// I2C Mux Select
++};
++
++struct cpld_pwm_port {
++	struct mic_cpld_m810z6_data *priv;
++	struct thermal_cooling_device *cdev;
++	u32 channel;
++	u32 *cooling_levels;
++	int num_levels;
++	unsigned long cur_state;
++};
++
++struct mic_cpld_m810z6_data {
++	enum chips chip_id;
++	struct i2c_client *client;
++	struct mutex lock;
++
++	// Reg Setting
++
++	// Properties for GPIO Control
++	struct gpio_chip gpio_chip;
++	struct GPIO_DEF_ENTRY *gpio_cfg;
++	size_t gpio_port_num;
++
++	// Properties for Fan Control
++	bool enable_hwmon;
++	struct device *hwmon_dev;
++
++	// Properties for Thermal Cooling Device
++	struct cpld_pwm_port pwm_ports[MAX_PWM_CHANNELS];
++
++	 struct gpio_desc *node_id_gpio;
++	 int node_id;
++};
+-- 
+2.43.0
+

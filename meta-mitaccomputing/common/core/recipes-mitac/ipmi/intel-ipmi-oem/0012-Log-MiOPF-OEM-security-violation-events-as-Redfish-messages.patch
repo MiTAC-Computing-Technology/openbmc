@@ -1,0 +1,104 @@
+From: Sonata Tsai <sonata.tsai@mitaccomputing.com>
+Date: Tue, 24 Nov 2026 00:00:00 +0000
+Subject: [PATCH] Log MiOPF OEM security violation events as Redfish messages
+
+BIOS reports failed setup password attempts with the MiOPF OEM sensor
+type 0xE3 (Security Violation):
+  offset 0x00: User login failed
+  offset 0x01: User login attempts exceed the maximum retry
+  Event Data 2: User ID
+
+These were only logged as a generic "SEL Entry Added: <raw>" entry.
+Decode them and log OpenBMC.0.1.InvalidLoginAttempted (Warning) instead.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+--- a/include/ipmi_to_redfish_hooks.hpp
++++ b/include/ipmi_to_redfish_hooks.hpp
+@@ -39,6 +39,13 @@
+     int offset;
+     int eventData2;
+     int eventData3;
++    int sensorType;
++};
++
++// MiOPF IPMI OEM sensor types
++enum class MiOPFSensorTypes
++{
++    securityViolation = 0xE3,
+ };
+ 
+ enum class BIOSSensors
+--- a/src/ipmi_to_redfish_hooks.cpp
++++ b/src/ipmi_to_redfish_hooks.cpp
+@@ -834,8 +834,50 @@
+     return true;
+ }
+ 
++// Record a MiOPF OEM "Security Violation" (sensor type 0xE3) event as a
++// readable Redfish message. Event Data 2 carries the User ID.
++static bool mioSecurityViolationHook(const SELData& selData,
++                                     const std::string& ipmiRaw)
++{
++    // Note: REDFISH_MESSAGE_ARGS is comma separated, so the argument must
++    // not contain a comma.
++    std::string interface =
++        "BIOS (User ID " + std::to_string(selData.eventData2);
++    switch (selData.offset)
++    {
++        case 0x00: // User login failed
++            interface += ")";
++            break;
++        case 0x01: // User login attempts exceed the maximum retry
++            interface += "; maximum retry exceeded)";
++            break;
++        default: // Reserved
++            return defaultMessageHook(ipmiRaw);
++    }
++
++    std::string journalMsg = "BIOS security violation IPMI event: " + ipmiRaw;
++    phosphor::logging::log<phosphor::logging::level::WARNING>(
++        journalMsg.c_str(),
++        phosphor::logging::entry("REDFISH_MESSAGE_ID=%s",
++                                 "OpenBMC.0.1.InvalidLoginAttempted"),
++        phosphor::logging::entry("REDFISH_MESSAGE_ARGS=%s",
++                                 interface.c_str()));
++
++    return true;
++}
++
+ static bool startRedfishHook(const SELData& selData, const std::string& ipmiRaw)
+ {
++    // MiOPF OEM sensor types are identified by sensor type rather than by
++    // generator ID / sensor number, so check them first.
++    if (static_cast<MiOPFSensorTypes>(selData.sensorType) ==
++            MiOPFSensorTypes::securityViolation &&
++        static_cast<BIOSEventTypes>(selData.eventType) ==
++            BIOSEventTypes::sensorSpecificOffset)
++    {
++        return mioSecurityViolationHook(selData, ipmiRaw);
++    }
++
+     uint8_t generatorIDLowByte = static_cast<uint8_t>(selData.generatorID);
+     // Generator ID is 7 bit and LS Bit contains '1' or '0' depending on the
+     // source. Refer IPMI SPEC, Table 32, SEL Event Records.
+@@ -903,7 +945,8 @@
+         .eventType = eventType,
+         .offset = eventData1 & 0x0F,
+         .eventData2 = eventData2,
+-        .eventData3 = eventData3};
++        .eventData3 = eventData3,
++        .sensorType = sensorType};
+ 
+     return redfish_hooks::startRedfishHook(selData, ipmiRaw);
+ }
+@@ -933,7 +976,8 @@
+         .eventType = eventType,
+         .offset = eventData1 & 0x0F,
+         .eventData2 = eventData2,
+-        .eventData3 = eventData3};
++        .eventData3 = eventData3,
++        .sensorType = sensorType};
+ 
+     return redfish_hooks::startRedfishHook(selData, ipmiRaw);
+ }

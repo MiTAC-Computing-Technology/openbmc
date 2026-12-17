@@ -18,6 +18,7 @@
 #include <mctp-driver.hpp>
 #include <mctp-packet.hpp>
 #include <mutex>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -122,6 +123,12 @@ class MCTPEndPointBase
         bool doSendReceive(MCTPPacketWrap* dataPack) const;
 
         bool isMessageTypeSupported(const std::uint8_t typeId) const;
+        // True once Get Message Type Support has succeeded. When it fails at
+        // attach time (endpoint not ready yet), no driver binds, so the
+        // owner retries with retryMessageSupportIfDue() and binds drivers
+        // when it returns true.
+        bool hasMessageTypes() const;
+        bool retryMessageSupportIfDue();
         bool isVDMTypeSupported(const struct PciVdmMsgTypeId typeId) const;
         bool isVDMTypeSupported(const struct IanaVdmMsgTypeId typeId) const;
 
@@ -159,6 +166,11 @@ class MCTPEndPointBase
         
         std::mutex _MCTPDriverHandleMutex;
         std::map<std::string, const MCTPDriverHandle*> _mctpDriverHandles;
+
+        // Message type query retry state.
+        bool _msgTypesValid = false;
+        std::uint32_t _msgTypeRetries = 0;
+        std::chrono::steady_clock::time_point _msgTypeRetryAt{};
 };
 
 };

@@ -1,8 +1,9 @@
-FILESEXTRAPATHS:append := ":${THISDIR}/${PN}"
+FILESEXTRAPATHS:append := ":${THISDIR}/${PN}_common"
+SRC_URI:append= " \
+    file://0001-config-enhance-aspeed-uart-routing-for-dual-nodes.patch \
+    "
 
-# Declare port spcific config files
-OBMC_CONSOLE_TTYS = "ttyS2"
-CONSOLE_CLIENT = "2200"
+require obmc-console_${SOC_FAMILY}.inc
 
 CONSOLE_SERVER_CONF_FMT = "file://server.{0}.conf"
 CONSOLE_CLIENT_CONF_FMT = "file://client.{0}.conf"

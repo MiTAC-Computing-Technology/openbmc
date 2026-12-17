@@ -1,0 +1,1203 @@
+From 5f07cc98778a40d85632d177e0905de64d8fd740 Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Thu, 8 Oct 2026 02:50:01 +0000
+Subject: [PATCH 1/2] dbus-sensors: Enable I3C PID hwmon device.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/i3c-pid-dev/I3cPidMain.cpp   | 838 +++++++++++++++++++++++++++++++
+ src/i3c-pid-dev/I3cPidSensor.cpp | 187 +++++++
+ src/i3c-pid-dev/I3cPidSensor.hpp | 124 +++++
+ src/i3c-pid-dev/meson.build      |  10 +
+ 4 files changed, 1159 insertions(+)
+ create mode 100644 src/i3c-pid-dev/I3cPidMain.cpp
+ create mode 100644 src/i3c-pid-dev/I3cPidSensor.cpp
+ create mode 100644 src/i3c-pid-dev/I3cPidSensor.hpp
+ create mode 100644 src/i3c-pid-dev/meson.build
+
+diff --git a/src/i3c-pid-dev/I3cPidMain.cpp b/src/i3c-pid-dev/I3cPidMain.cpp
+new file mode 100644
+index 0000000..81abd13
+--- /dev/null
++++ b/src/i3c-pid-dev/I3cPidMain.cpp
+@@ -0,0 +1,838 @@
++#include "I3cPidSensor.hpp"
++#include "SensorPaths.hpp"
++#include "Thresholds.hpp"
++#include "Utils.hpp"
++#include "VariantVisitors.hpp"
++
++#include <boost/asio/error.hpp>
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/post.hpp>
++#include <boost/asio/steady_timer.hpp>
++#include <boost/container/flat_map.hpp>
++#include <boost/container/flat_set.hpp>
++#include <phosphor-logging/lg2.hpp>
++#include <phosphor-logging/lg2/flags.hpp>
++#include <sdbusplus/asio/connection.hpp>
++#include <sdbusplus/asio/object_server.hpp>
++#include <sdbusplus/bus.hpp>
++#include <sdbusplus/bus/match.hpp>
++#include <sdbusplus/message.hpp>
++#include <sdbusplus/message/native_types.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <exception>
++#include <filesystem>
++#include <functional>
++#include <iterator>
++#include <memory>
++#include <optional>
++#include <regex>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++#include <utility>
++#include <variant>
++#include <vector>
++
++static constexpr const char* sensorType = "I3C_PID";
++static constexpr std::array<const char*, 1> sensorTypes{sensorType};
++static constexpr float pollRateDefault = 1.0F;
++
++// While a configured device is not enumerated yet (e.g. it only appears after
++// the host has booted), rescan at this interval until everything is found.
++static constexpr std::chrono::seconds rescanRetryInterval(10);
++
++// Devices are enumerated by the I3C controller driver (and by whatever
++// external program triggers that), this service never rescans the bus.
++static constexpr const char* i3cDevicesRoot = "/sys/bus/i3c/devices";
++
++// One I3C_PID record (Exposes entry) from entity-manager.
++struct I3cPidRecord
++{
++    std::string configPath;
++    const SensorData* sensorData = nullptr; // all interfaces incl. ThresholdsN
++    const SensorBaseConfigMap* config = nullptr;
++    uint64_t bus = 0;
++    std::vector<uint64_t> pids; // allowlist, in configuration order
++};
++
++// An enumerated I3C device on one bus.
++struct I3cPidDevice
++{
++    uint64_t pid = 0;
++    std::filesystem::path devicePath;
++    std::filesystem::path hwmonPath; // empty if no hwmon registered (yet)
++};
++
++// One <prefix><N>_input file of a hwmon device.
++struct HwmonChannel
++{
++    const SensorKind* kind = nullptr;
++    std::string label; // e.g. "temp1", matches threshold Label
++    std::string inputPath;
++};
++
++// Sensors are tracked by (configuration path, channel label) rather than by
++// hwmon path, so a device re-created under another hwmonN after a host power
++// cycle maps onto the same sensor instead of creating a duplicate.
++using SensorKey = std::pair<std::string, std::string>;
++using SensorMap =
++    boost::container::flat_map<SensorKey, std::shared_ptr<I3cPidSensor>>;
++
++static std::vector<I3cPidRecord> parseRecords(
++    const ManagedObjectType& sensorConfigurations)
++{
++    std::vector<I3cPidRecord> records;
++    const std::string interface = configInterfaceName(sensorType);
++
++    for (const auto& [path, sensorData] : sensorConfigurations)
++    {
++        auto findCfg = sensorData.find(interface);
++        if (findCfg == sensorData.end())
++        {
++            continue;
++        }
++        const SensorBaseConfigMap& cfg = findCfg->second;
++
++        auto findBus = cfg.find("Bus");
++        if (findBus == cfg.end())
++        {
++            lg2::error("'{PATH}': Bus missing", "PATH", path.str);
++            continue;
++        }
++        uint64_t bus = 0;
++        try
++        {
++            bus = std::visit(VariantToUnsignedIntVisitor(), findBus->second);
++        }
++        catch (const std::invalid_argument&)
++        {
++            lg2::error("'{PATH}': Bus invalid", "PATH", path.str);
++            continue;
++        }
++
++        // Pid holds 48-bit values: read it as the uint64_t array
++        // entity-manager provides, the numeric visitors would truncate.
++        auto findPid = cfg.find("Pid");
++        const std::vector<uint64_t>* pids =
++            (findPid == cfg.end())
++                ? nullptr
++                : std::get_if<std::vector<uint64_t>>(&findPid->second);
++        if (pids == nullptr || pids->empty())
++        {
++            lg2::error("'{PATH}': Pid missing or not an array of integers",
++                       "PATH", path.str);
++            continue;
++        }
++
++        records.push_back(
++            I3cPidRecord{path.str, &sensorData, &cfg, bus, *pids});
++    }
++    return records;
++}
++
++static void checkPidOverlap(const std::vector<I3cPidRecord>& records)
++{
++    for (auto first = records.begin(); first != records.end(); ++first)
++    {
++        for (auto second = std::next(first); second != records.end(); ++second)
++        {
++            if (first->bus != second->bus)
++            {
++                continue;
++            }
++            for (uint64_t pid : first->pids)
++            {
++                if (std::find(second->pids.begin(), second->pids.end(), pid) !=
++                    second->pids.end())
++                {
++                    lg2::warning(
++                        "'{PATH}' and '{OTHER_PATH}' both list PID {PID} on "
++                        "I3C bus {BUS}",
++                        "PATH", first->configPath, "OTHER_PATH",
++                        second->configPath, "PID", lg2::hex, pid, "BUS",
++                        first->bus);
++                }
++            }
++        }
++    }
++}
++
++// The sysfs "pid" attribute holds the PID in hex without a "0x" prefix
++// (e.g. "118"). It is parsed into a number and never compared as a string.
++static std::optional<uint64_t> readPidFile(const std::filesystem::path& pidFile)
++{
++    std::optional<std::string> content = openAndRead(pidFile.string());
++    if (!content || content->empty())
++    {
++        return std::nullopt;
++    }
++    char* end = nullptr;
++    errno = 0;
++    uint64_t pid = std::strtoull(content->c_str(), &end, 16);
++    if (end == content->c_str() || errno == ERANGE)
++    {
++        lg2::error("Invalid PID '{VALUE}' in '{PATH}'", "VALUE", *content,
++                   "PATH", pidFile.string());
++        return std::nullopt;
++    }
++    return pid;
++}
++
++static std::filesystem::path findHwmonDir(
++    const std::filesystem::path& devicePath)
++{
++    std::vector<std::filesystem::path> found;
++    std::error_code ec;
++    for (const auto& entry :
++         std::filesystem::directory_iterator(devicePath / "hwmon", ec))
++    {
++        if (entry.path().filename().string().starts_with("hwmon"))
++        {
++            found.push_back(entry.path());
++        }
++    }
++    if (found.empty())
++    {
++        return {};
++    }
++    std::sort(found.begin(), found.end());
++    if (found.size() > 1)
++    {
++        lg2::warning("'{PATH}' has {COUNT} hwmon devices, using '{HWMON}'",
++                     "PATH", devicePath.string(), "COUNT", found.size(),
++                     "HWMON", found.front().string());
++    }
++    return found.front();
++}
++
++// Lists the devices named "<bus>-*" and reads their PID from "<dev>/pid",
++// falling back to "<dev>/hwmon/hwmon*/device/pid".
++static std::vector<I3cPidDevice> findBusDevices(uint64_t bus)
++{
++    // Only report each finding once, the retry timer rescans periodically.
++    static boost::container::flat_set<std::string> logged;
++
++    std::vector<I3cPidDevice> devices;
++    const std::string prefix = std::to_string(bus) + "-";
++    std::error_code ec;
++    for (const auto& entry :
++         std::filesystem::directory_iterator(i3cDevicesRoot, ec))
++    {
++        const std::filesystem::path& devicePath = entry.path();
++        if (!devicePath.filename().string().starts_with(prefix))
++        {
++            continue;
++        }
++
++        I3cPidDevice device;
++        device.devicePath = devicePath;
++        device.hwmonPath = findHwmonDir(devicePath);
++
++        std::filesystem::path pidFile = devicePath / "pid";
++        std::optional<uint64_t> pid = readPidFile(pidFile);
++        if (!pid && !device.hwmonPath.empty())
++        {
++            pidFile = device.hwmonPath / "device" / "pid";
++            pid = readPidFile(pidFile);
++        }
++        if (!pid)
++        {
++            if (logged.insert(devicePath.string()).second)
++            {
++                lg2::warning("I3C device '{PATH}': no readable pid file",
++                             "PATH", devicePath.string());
++            }
++            continue;
++        }
++        device.pid = *pid;
++
++        if (logged.insert(pidFile.string() + "|" + device.hwmonPath.string())
++                .second)
++        {
++            lg2::info("I3C device '{PATH}': PID {PID} read from '{PID_FILE}', "
++                      "hwmon '{HWMON}'",
++                      "PATH", devicePath.string(), "PID", lg2::hex, device.pid,
++                      "PID_FILE", pidFile.string(), "HWMON",
++                      device.hwmonPath.string());
++        }
++        devices.push_back(std::move(device));
++    }
++    if (ec)
++    {
++        lg2::error("Cannot list '{PATH}': {ERROR}", "PATH", i3cDevicesRoot,
++                   "ERROR", ec.message());
++    }
++    return devices;
++}
++
++// The first PID of the allowlist, in configuration order, that is present on
++// the bus wins; other matching devices are reported and ignored.
++static const I3cPidDevice* selectDevice(
++    const I3cPidRecord& record, const std::vector<I3cPidDevice>& devices)
++{
++    static boost::container::flat_set<std::string> logged;
++
++    const I3cPidDevice* selected = nullptr;
++    for (uint64_t pid : record.pids)
++    {
++        auto findDevice = std::find_if(
++            devices.begin(), devices.end(),
++            [pid](const I3cPidDevice& device) { return device.pid == pid; });
++        if (findDevice == devices.end())
++        {
++            continue;
++        }
++        if (selected == nullptr)
++        {
++            selected = &*findDevice;
++            continue;
++        }
++        if (logged.insert(record.configPath + "|" +
++                          findDevice->devicePath.string())
++                .second)
++        {
++            lg2::warning("'{PATH}': ignoring I3C device '{DEVICE}', already "
++                         "using '{SELECTED}'",
++                         "PATH", record.configPath, "DEVICE",
++                         findDevice->devicePath.string(), "SELECTED",
++                         selected->devicePath.string());
++        }
++    }
++    return selected;
++}
++
++// A single pass over the hwmon directory picks up every known channel.
++static std::vector<HwmonChannel> scanHwmonChannels(
++    const std::filesystem::path& hwmonPath)
++{
++    static const std::regex inputRegex(R"(^([a-z]+)(\d+)_input$)");
++
++    std::vector<HwmonChannel> channels;
++    std::error_code ec;
++    for (const auto& entry : std::filesystem::directory_iterator(hwmonPath, ec))
++    {
++        const std::string fileName = entry.path().filename().string();
++        std::smatch match;
++        if (!std::regex_match(fileName, match, inputRegex))
++        {
++            continue;
++        }
++        const SensorKind* kind = findSensorKind(match[1].str());
++        if (kind == nullptr)
++        {
++            continue; // not a quantity we know how to publish
++        }
++        channels.push_back(HwmonChannel{kind, match[1].str() + match[2].str(),
++                                        entry.path().string()});
++    }
++    // directory order is arbitrary, keep conflict resolution deterministic
++    std::sort(channels.begin(), channels.end(),
++              [](const HwmonChannel& lhs, const HwmonChannel& rhs) {
++                  return lhs.inputPath < rhs.inputPath;
++              });
++    return channels;
++}
++
++static std::optional<double> getConfigDouble(const SensorBaseConfigMap& cfg,
++                                             const std::string& key,
++                                             const std::string& path)
++{
++    auto findKey = cfg.find(key);
++    if (findKey == cfg.end())
++    {
++        return std::nullopt;
++    }
++    try
++    {
++        return std::visit(VariantToDoubleVisitor(), findKey->second);
++    }
++    catch (const std::invalid_argument&)
++    {
++        lg2::error("'{PATH}': {KEY} is not a number", "PATH", path, "KEY",
++                   key);
++        return std::nullopt;
++    }
++}
++
++// Returns nullopt for channels without "<label>_Name", they are not created.
++// Configuration warnings are only logged when 'verbose' is set, which is
++// done once per sensor (re)creation rather than on every rescan.
++static std::optional<I3cPidSensorParams> buildSensorParams(
++    const I3cPidRecord& record, const HwmonChannel& channel, bool verbose)
++{
++    const SensorBaseConfigMap& cfg = *record.config;
++    const std::string& label = channel.label;
++    const SensorKind& kind = *channel.kind;
++
++    auto findName = cfg.find(label + "_Name");
++    if (findName == cfg.end())
++    {
++        return std::nullopt;
++    }
++
++    I3cPidSensorParams params;
++    try
++    {
++        params.name = std::visit(VariantToStringVisitor(), findName->second);
++    }
++    catch (const std::invalid_argument&)
++    {
++        params.name.clear();
++    }
++    if (params.name.empty())
++    {
++        if (verbose)
++        {
++            lg2::error("'{PATH}': {LABEL}_Name invalid", "PATH",
++                       record.configPath, "LABEL", label);
++        }
++        return std::nullopt;
++    }
++
++    params.label = label;
++    params.kind = &kind;
++    params.configThresholdCount = static_cast<size_t>(std::count_if(
++        record.sensorData->begin(), record.sensorData->end(),
++        [](const auto& entry) {
++            return entry.first.find("Thresholds") != std::string::npos;
++        }));
++    params.minValue = getConfigDouble(cfg, label + "_Min", record.configPath)
++                          .value_or(kind.defaultMin);
++    params.maxValue = getConfigDouble(cfg, label + "_Max", record.configPath)
++                          .value_or(kind.defaultMax);
++    if (!(params.minValue < params.maxValue))
++    {
++        if (verbose)
++        {
++            lg2::warning("'{PATH}': {LABEL} Min {MIN} >= Max {MAX}, using "
++                         "defaults {DEFAULT_MIN} / {DEFAULT_MAX}",
++                         "PATH", record.configPath, "LABEL", label, "MIN",
++                         params.minValue, "MAX", params.maxValue,
++                         "DEFAULT_MIN", kind.defaultMin, "DEFAULT_MAX",
++                         kind.defaultMax);
++        }
++        params.minValue = kind.defaultMin;
++        params.maxValue = kind.defaultMax;
++    }
++
++    // Only thresholds whose Label equals the channel label apply; a sensor
++    // without thresholds is still created.
++    if (!parseThresholdsFromConfig(*record.sensorData, params.thresholds,
++                                   &label) &&
++        verbose)
++    {
++        lg2::error("'{PATH}': error populating thresholds for {LABEL}", "PATH",
++                   record.configPath, "LABEL", label);
++    }
++    if (verbose)
++    {
++        for (const thresholds::Threshold& threshold : params.thresholds)
++        {
++            if (threshold.value < params.minValue ||
++                threshold.value > params.maxValue)
++            {
++                lg2::warning("'{PATH}': {LABEL} threshold {VALUE} is outside "
++                             "[{MIN}, {MAX}]",
++                             "PATH", record.configPath, "LABEL", label,
++                             "VALUE", threshold.value, "MIN", params.minValue,
++                             "MAX", params.maxValue);
++            }
++        }
++    }
++
++    params.pollRate = getPollRate(cfg, pollRateDefault);
++    params.powerState = getPowerState(cfg);
++    return params;
++}
++
++struct WantedSensor
++{
++    SensorKey key;
++    I3cPidSensorParams params;
++    const I3cPidRecord* record = nullptr;
++    HwmonChannel channel;
++};
++
++// Brings 'sensors' in line with the configuration and the devices currently
++// enumerated. Returns true if some configured device was not found, or a
++// sensor could not be created, so the caller should retry later.
++static bool reconcileSensors(
++    boost::asio::io_context& io, sdbusplus::asio::object_server& objectServer,
++    SensorMap& sensors,
++    std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
++    const ManagedObjectType& sensorConfigurations, bool configChanged)
++{
++    static boost::container::flat_set<std::string> missingRecords;
++    static boost::container::flat_set<SensorKey> nameConflicts;
++
++    std::vector<I3cPidRecord> records = parseRecords(sensorConfigurations);
++    if (configChanged)
++    {
++        checkPidOverlap(records);
++    }
++
++    // Enumerate every bus only once per scan.
++    boost::container::flat_map<uint64_t, std::vector<I3cPidDevice>> busDevices;
++    std::vector<WantedSensor> wanted;
++    // Sensors of records whose device is gone are kept (reading NaN or
++    // counting errors) as long as their label is still configured.
++    boost::container::flat_set<SensorKey> kept;
++    bool retry = false;
++
++    for (const I3cPidRecord& record : records)
++    {
++        auto findBus = busDevices.find(record.bus);
++        if (findBus == busDevices.end())
++        {
++            findBus =
++                busDevices.emplace(record.bus, findBusDevices(record.bus))
++                    .first;
++        }
++        const I3cPidDevice* device = selectDevice(record, findBus->second);
++        if (device == nullptr || device->hwmonPath.empty())
++        {
++            retry = true;
++            if (missingRecords.insert(record.configPath).second)
++            {
++                lg2::info("'{PATH}': no hwmon device for any configured PID "
++                          "on I3C bus {BUS} yet",
++                          "PATH", record.configPath, "BUS", record.bus);
++            }
++            for (const auto& [key, sensor] : sensors)
++            {
++                if (key.first == record.configPath &&
++                    record.config->find(key.second + "_Name") !=
++                        record.config->end())
++                {
++                    kept.insert(key);
++                }
++            }
++            continue;
++        }
++        if (missingRecords.erase(record.configPath) != 0U)
++        {
++            lg2::info("'{PATH}': using '{HWMON}'", "PATH", record.configPath,
++                      "HWMON", device->hwmonPath.string());
++        }
++
++        for (const HwmonChannel& channel : scanHwmonChannels(device->hwmonPath))
++        {
++            std::optional<I3cPidSensorParams> params =
++                buildSensorParams(record, channel, false);
++            if (!params)
++            {
++                continue;
++            }
++            wanted.push_back(WantedSensor{{record.configPath, channel.label},
++                                          std::move(*params),
++                                          &record,
++                                          channel});
++        }
++    }
++
++    // Drop sensors that are no longer configured. Records absent from this
++    // response are left alone: a failed configuration query must not wipe
++    // sensors, removed records are handled by the InterfacesRemoved match.
++    boost::container::flat_set<SensorKey> wantedKeys;
++    for (const WantedSensor& want : wanted)
++    {
++        wantedKeys.insert(want.key);
++    }
++    for (auto it = sensors.begin(); it != sensors.end();)
++    {
++        const std::string& configPath = it->first.first;
++        bool recordPresent =
++            std::any_of(records.begin(), records.end(),
++                        [&configPath](const I3cPidRecord& record) {
++                            return record.configPath == configPath;
++                        });
++        if (recordPresent && !wantedKeys.contains(it->first) &&
++            !kept.contains(it->first))
++        {
++            lg2::info("Removing sensor '{NAME}': {LABEL} no longer configured",
++                      "NAME", it->second->name, "LABEL", it->first.second);
++            it = sensors.erase(it);
++        }
++        else
++        {
++            ++it;
++        }
++    }
++
++    // Sensors whose file or configuration changed are destroyed before any
++    // new one is created, so that their D-Bus paths are free again.
++    std::vector<const WantedSensor*> toCreate;
++    for (const WantedSensor& want : wanted)
++    {
++        auto findSensor = sensors.find(want.key);
++        if (findSensor != sensors.end())
++        {
++            I3cPidSensor& sensor = *findSensor->second;
++            bool samePath = sensor.getPath() == want.channel.inputPath;
++            bool sameParams = sensor.getParams() == want.params;
++            if (samePath && sameParams && !sensor.isStale())
++            {
++                continue;
++            }
++            lg2::info("Recreating sensor '{NAME}' ({REASON})", "NAME",
++                      sensor.name, "REASON",
++                      !sameParams ? "configuration changed"
++                                  : (!samePath ? "hwmon path changed"
++                                               : "device re-enumerated"));
++            sensors.erase(findSensor);
++        }
++        toCreate.push_back(&want);
++    }
++
++    boost::container::flat_map<std::string, SensorKey> claimedNames;
++    for (const auto& [key, sensor] : sensors)
++    {
++        claimedNames.emplace(sensor->name, key);
++    }
++
++    for (const WantedSensor* want : toCreate)
++    {
++        // same escaping as the Sensor base class applies to its name
++        std::string dbusName =
++            sensor_paths::escapePathForDbus(escapeName(want->params.name));
++        auto [claim, inserted] = claimedNames.emplace(dbusName, want->key);
++        if (!inserted)
++        {
++            if (nameConflicts.insert(want->key).second)
++            {
++                lg2::warning(
++                    "'{PATH}': {LABEL} sensor name '{NAME}' is already used by "
++                    "'{OTHER_PATH}' {OTHER_LABEL}, not creating it",
++                    "PATH", want->key.first, "LABEL", want->key.second,
++                    "NAME", dbusName, "OTHER_PATH", claim->second.first,
++                    "OTHER_LABEL", claim->second.second);
++            }
++            continue;
++        }
++        nameConflicts.erase(want->key);
++
++        I3cPidSensorParams params =
++            buildSensorParams(*want->record, want->channel, true)
++                .value_or(want->params);
++        try
++        {
++            auto sensor = std::make_shared<I3cPidSensor>(
++                want->channel.inputPath, sensorType, objectServer,
++                dbusConnection, io, params, want->record->configPath);
++            sensor->setupRead();
++            lg2::info("Created sensor '{NAME}' from '{FILE}'", "NAME",
++                      sensor->name, "FILE", want->channel.inputPath);
++            sensors[want->key] = std::move(sensor);
++        }
++        catch (const std::exception& e)
++        {
++            lg2::error("Failed to create sensor '{NAME}' from '{FILE}': "
++                       "{ERROR}",
++                       "NAME", dbusName, "FILE", want->channel.inputPath,
++                       "ERROR", e.what());
++            claimedNames.erase(dbusName);
++            retry = true;
++        }
++    }
++    return retry;
++}
++
++static void createSensors(
++    boost::asio::io_context& io, sdbusplus::asio::object_server& objectServer,
++    SensorMap& sensors,
++    std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
++    boost::asio::steady_timer& retryTimer, bool configChanged)
++{
++    auto getter = std::make_shared<GetSensorConfiguration>(
++        dbusConnection,
++        [&io, &objectServer, &sensors, &dbusConnection, &retryTimer,
++         configChanged](const ManagedObjectType& sensorConfigurations) {
++            static bool retrying = false;
++
++            bool retry =
++                reconcileSensors(io, objectServer, sensors, dbusConnection,
++                                 sensorConfigurations, configChanged);
++            if (!retry)
++            {
++                if (retrying)
++                {
++                    lg2::info("All configured I3C PID devices found");
++                    retrying = false;
++                }
++                retryTimer.cancel();
++                return;
++            }
++            if (!retrying)
++            {
++                lg2::info("Rescanning every {SECONDS}s until all configured "
++                          "I3C PID devices are found",
++                          "SECONDS", rescanRetryInterval.count());
++                retrying = true;
++            }
++            // this implicitly cancels a pending retry
++            retryTimer.expires_after(rescanRetryInterval);
++            retryTimer.async_wait([&io, &objectServer, &sensors,
++                                   &dbusConnection, &retryTimer](
++                                      const boost::system::error_code& ec) {
++                if (ec == boost::asio::error::operation_aborted)
++                {
++                    return;
++                }
++                if (ec)
++                {
++                    lg2::error("retry timer error");
++                    return;
++                }
++                createSensors(io, objectServer, sensors, dbusConnection,
++                              retryTimer, false);
++            });
++        });
++    getter->getConfiguration(std::vector<std::string>{sensorType});
++}
++
++// A newly added record arrives as InterfacesAdded, not PropertiesChanged.
++static bool addsI3cPidInterface(sdbusplus::message_t& message)
++{
++    sdbusplus::message::object_path path;
++    boost::container::flat_map<std::string, SensorBaseConfigMap> interfaces;
++    try
++    {
++        message.read(path, interfaces);
++    }
++    catch (const std::exception&)
++    {
++        return true; // can't tell, rescanning is harmless
++    }
++    const std::string interface = configInterfaceName(sensorType);
++    return std::any_of(interfaces.begin(), interfaces.end(),
++                       [&interface](const auto& entry) {
++                           return entry.first.starts_with(interface);
++                       });
++}
++
++static void interfaceRemoved(sdbusplus::message_t& message, SensorMap& sensors)
++{
++    if (message.is_method_error())
++    {
++        lg2::error("interfacesRemoved callback method error");
++        return;
++    }
++
++    sdbusplus::message::object_path path;
++    std::vector<std::string> interfaces;
++
++    message.read(path, interfaces);
++
++    if (std::find(interfaces.begin(), interfaces.end(),
++                  configInterfaceName(sensorType)) == interfaces.end())
++    {
++        return;
++    }
++
++    auto sensorIt = sensors.begin();
++    while (sensorIt != sensors.end())
++    {
++        if (sensorIt->first.first == path.str)
++        {
++            lg2::info("Removing sensor '{NAME}': configuration removed",
++                      "NAME", sensorIt->second->name);
++            sensorIt = sensors.erase(sensorIt);
++        }
++        else
++        {
++            sensorIt++;
++        }
++    }
++}
++
++int main()
++{
++    boost::asio::io_context io;
++    auto systemBus = std::make_shared<sdbusplus::asio::connection>(io);
++    sdbusplus::asio::object_server objectServer(systemBus, true);
++    objectServer.add_manager("/xyz/openbmc_project/sensors");
++    systemBus->request_name("xyz.openbmc_project.I3cPidDevSensor");
++
++    SensorMap sensors;
++    boost::asio::steady_timer retryTimer(io);
++
++    // Must be registered before any sensor exists: sensors install a no-op
++    // power match themselves, and only the first registration takes effect.
++    auto powerCallBack = [&io, &objectServer, &sensors, &systemBus,
++                          &retryTimer](PowerState /*type*/, bool state) {
++        // Devices behind the CPU may only enumerate once the host is up.
++        // Nothing to do when power goes away: sensors publish NaN by
++        // themselves and are kept.
++        if (state)
++        {
++            createSensors(io, objectServer, sensors, systemBus, retryTimer,
++                          false);
++        }
++    };
++    setupPowerMatchCallback(systemBus, powerCallBack);
++
++    boost::asio::post(io, [&]() {
++        createSensors(io, objectServer, sensors, systemBus, retryTimer, true);
++    });
++
++    boost::asio::steady_timer filterTimer(io);
++    std::function<void(sdbusplus::message_t&)> eventHandler =
++        [&](sdbusplus::message_t& message) {
++            if (message.is_method_error())
++            {
++                lg2::error("callback method error");
++                return;
++            }
++            // this implicitly cancels the timer
++            filterTimer.expires_after(std::chrono::seconds(1));
++
++            filterTimer.async_wait([&](const boost::system::error_code& ec) {
++                if (ec == boost::asio::error::operation_aborted)
++                {
++                    /* we were canceled*/
++                    return;
++                }
++                if (ec)
++                {
++                    lg2::error("timer error");
++                    return;
++                }
++                createSensors(io, objectServer, sensors, systemBus, retryTimer,
++                              true);
++            });
++        };
++
++    std::vector<std::unique_ptr<sdbusplus::bus::match_t>> matches =
++        setupPropertiesChangedMatches(*systemBus, sensorTypes, eventHandler);
++    setupManufacturingModeMatch(*systemBus);
++
++    matches.emplace_back(std::make_unique<sdbusplus::bus::match_t>(
++        static_cast<sdbusplus::bus_t&>(*systemBus),
++        "type='signal',member='InterfacesAdded',arg0path='" +
++            std::string(inventoryPath) + "/'",
++        [&eventHandler](sdbusplus::message_t& message) {
++            if (addsI3cPidInterface(message))
++            {
++                eventHandler(message);
++            }
++        }));
++
++    // Watch for entity-manager to remove configuration interfaces
++    // so the corresponding sensors can be removed.
++    matches.emplace_back(std::make_unique<sdbusplus::bus::match_t>(
++        static_cast<sdbusplus::bus_t&>(*systemBus),
++        "type='signal',member='InterfacesRemoved',arg0path='" +
++            std::string(inventoryPath) + "/'",
++        [&sensors](sdbusplus::message_t& msg) {
++            interfaceRemoved(msg, sensors);
++        }));
++
++    io.run();
++}
+diff --git a/src/i3c-pid-dev/I3cPidSensor.cpp b/src/i3c-pid-dev/I3cPidSensor.cpp
+new file mode 100644
+index 0000000..fdefdc4
+--- /dev/null
++++ b/src/i3c-pid-dev/I3cPidSensor.cpp
+@@ -0,0 +1,187 @@
++#include "I3cPidSensor.hpp"
++
++#include "SensorPaths.hpp"
++#include "Thresholds.hpp"
++#include "Utils.hpp"
++#include "sensor.hpp"
++
++#include <sys/stat.h>
++
++#include <boost/asio/buffer.hpp>
++#include <boost/asio/error.hpp>
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/random_access_file.hpp>
++#include <phosphor-logging/lg2.hpp>
++#include <sdbusplus/asio/connection.hpp>
++#include <sdbusplus/asio/object_server.hpp>
++
++#include <charconv>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <string>
++#include <system_error>
++#include <vector>
++
++static constexpr const char* sensorPathPrefix = "/xyz/openbmc_project/sensors/";
++
++// hwmon reports values in milli/micro units, see
++// https://www.kernel.org/doc/Documentation/hwmon/sysfs-interface
++// The SensorKind table holds the divisor for each channel prefix.
++//
++// Note on blocking: reading an SBRMI/SBTSI attribute makes the kernel perform
++// an I3C transfer inside the sysfs read, which can take a while or stall when
++// the CPU is not responding. The file is opened once and read with
++// random_access_file, which this project builds on io_uring
++// (BOOST_ASIO_HAS_IO_URING); kernfs files can't be read non-blocking, so
++// io_uring hands the read to a kernel worker and the io_context is not blocked.
++// Only one read is issued per poll period, at offset 0, without re-opening.
++
++I3cPidSensor::I3cPidSensor(
++    const std::string& path, const std::string& objectType,
++    sdbusplus::asio::object_server& objectServer,
++    std::shared_ptr<sdbusplus::asio::connection>& conn,
++    boost::asio::io_context& io, const I3cPidSensorParams& params,
++    const std::string& sensorConfiguration) :
++    Sensor(escapeName(params.name),
++           std::vector<thresholds::Threshold>(params.thresholds),
++           sensorConfiguration, objectType, false, false, params.maxValue,
++           params.minValue, conn, params.powerState),
++    objServer(objectServer),
++    inputDev(io, path, boost::asio::random_access_file::read_only),
++    waitTimer(io), path(path), params(params),
++    sensorPollMs(static_cast<unsigned int>(params.pollRate * 1000))
++{
++    std::string dbusPath = sensorPathPrefix +
++                           sensor_paths::getPathForUnits(params.kind->unit) +
++                           "/" + name;
++
++    sensorInterface = objectServer.add_interface(dbusPath, sensorValueInterface);
++
++    for (const auto& threshold : thresholds)
++    {
++        std::string interface = thresholds::getInterface(threshold.level);
++        thresholdInterfaces[static_cast<size_t>(threshold.level)] =
++            objectServer.add_interface(dbusPath, interface);
++    }
++    // Filled in by createAssociation() from setInitialProperties(), which
++    // associates the sensor with the inventory item holding its configuration.
++    association = objectServer.add_interface(dbusPath, association::interface);
++    setInitialProperties(params.kind->unit, params.label,
++                         params.configThresholdCount);
++}
++
++I3cPidSensor::~I3cPidSensor()
++{
++    // close the input dev to cancel async operations
++    inputDev.close();
++    waitTimer.cancel();
++
++    for (const auto& iface : thresholdInterfaces)
++    {
++        objServer.remove_interface(iface);
++    }
++    objServer.remove_interface(sensorInterface);
++    objServer.remove_interface(association);
++}
++
++bool I3cPidSensor::isStale()
++{
++    struct stat opened{};
++    struct stat current{};
++    if (fstat(inputDev.native_handle(), &opened) != 0)
++    {
++        return true;
++    }
++    if (stat(path.c_str(), &current) != 0)
++    {
++        return true;
++    }
++    return opened.st_dev != current.st_dev || opened.st_ino != current.st_ino;
++}
++
++void I3cPidSensor::setupRead()
++{
++    // Host is not in the configured PowerState: publish NaN, skip the
++    // threshold check, and don't touch the device (SBRMI answers EIO then).
++    if (!readingStateGood())
++    {
++        markAvailable(false);
++        updateValue(std::numeric_limits<double>::quiet_NaN());
++        restartRead();
++        return;
++    }
++
++    std::weak_ptr<I3cPidSensor> weakRef = weak_from_this();
++    inputDev.async_read_some_at(
++        0, boost::asio::buffer(readBuf),
++        [weakRef](const boost::system::error_code& ec, std::size_t bytesRead) {
++            std::shared_ptr<I3cPidSensor> self = weakRef.lock();
++            if (self)
++            {
++                self->handleResponse(ec, bytesRead);
++            }
++        });
++}
++
++void I3cPidSensor::restartRead()
++{
++    std::weak_ptr<I3cPidSensor> weakRef = weak_from_this();
++    waitTimer.expires_after(std::chrono::milliseconds(sensorPollMs));
++    waitTimer.async_wait([weakRef](const boost::system::error_code& ec) {
++        if (ec == boost::asio::error::operation_aborted)
++        {
++            return; // we're being canceled
++        }
++        std::shared_ptr<I3cPidSensor> self = weakRef.lock();
++        if (!self)
++        {
++            return;
++        }
++        self->setupRead();
++    });
++}
++
++void I3cPidSensor::handleResponse(const boost::system::error_code& err,
++                                  size_t bytesRead)
++{
++    if ((err == boost::asio::error::operation_aborted) ||
++        (err == boost::system::errc::bad_file_descriptor))
++    {
++        lg2::info("I3C PID sensor '{NAME}' stopped reading '{PATH}'", "NAME",
++                  name, "PATH", path);
++        return; // we're being destroyed
++    }
++
++    // Any other error (EIO from SBRMI, ENODEV once the device is gone) only
++    // counts against the sensor; it stays on D-Bus and keeps polling, and a
++    // rescan re-opens it when the device comes back.
++    if (!err)
++    {
++        const char* bufEnd = readBuf.data() + bytesRead;
++        int64_t nvalue = 0;
++        std::from_chars_result ret =
++            std::from_chars(readBuf.data(), bufEnd, nvalue);
++        if (ret.ec != std::errc())
++        {
++            incrementError();
++        }
++        else
++        {
++            updateValue(static_cast<double>(nvalue) / params.kind->scale);
++        }
++    }
++    else
++    {
++        incrementError();
++    }
++
++    restartRead();
++}
++
++void I3cPidSensor::checkThresholds()
++{
++    thresholds::checkThresholds(this);
++}
+diff --git a/src/i3c-pid-dev/I3cPidSensor.hpp b/src/i3c-pid-dev/I3cPidSensor.hpp
+new file mode 100644
+index 0000000..97449ff
+--- /dev/null
++++ b/src/i3c-pid-dev/I3cPidSensor.hpp
+@@ -0,0 +1,124 @@
++#pragma once
++
++#include "SensorPaths.hpp"
++#include "Thresholds.hpp"
++#include "Utils.hpp"
++#include "sensor.hpp"
++
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/random_access_file.hpp>
++#include <boost/asio/steady_timer.hpp>
++#include <sdbusplus/asio/connection.hpp>
++#include <sdbusplus/asio/object_server.hpp>
++
++#include <array>
++#include <cstddef>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++// Describes one kind of physical quantity. The table is keyed by the hwmon
++// channel prefix ("temp" for temp1_input), but nothing else in a row is hwmon
++// specific: a future non-hwmon source (e.g. IIO in_pressure_input) only needs
++// to map its channel name onto a row and can reuse the rest unchanged.
++//
++// Adding a kind means: add a row here, add the prefix to the entity-manager
++// schema, and make sure sensor_paths::getPathForUnits() knows the unit.
++struct SensorKind
++{
++    std::string_view prefix; // hwmon channel prefix, e.g. "temp"
++    const char* unit;        // one of the sensor_paths::unit* constants
++    double scale;            // D-Bus value = raw sysfs value / scale
++    double defaultMin;       // in the converted (D-Bus) unit
++    double defaultMax;       // in the converted (D-Bus) unit
++};
++
++// Default Min/Max values are placeholders, boards are expected to override
++// them with <label>_Min / <label>_Max.
++constexpr std::array<SensorKind, 5> sensorKinds{{
++    {"temp", sensor_paths::unitDegreesC, 1000.0, -50.0, 127.0}, // mdegC
++    {"power", sensor_paths::unitWatts, 1000000.0, 0.0, 2000.0}, // uW
++    {"curr", sensor_paths::unitAmperes, 1000.0, 0.0, 500.0},    // mA
++    {"in", sensor_paths::unitVolts, 1000.0, 0.0, 60.0},         // mV
++    {"fan", sensor_paths::unitRPMs, 1.0, 0.0, 30000.0},         // RPM
++    // "humidity" (m%RH) is not listed: sensor_paths::getPathForUnits() has no
++    // mapping for unitPercentRH yet.
++}};
++
++inline const SensorKind* findSensorKind(std::string_view prefix)
++{
++    for (const SensorKind& kind : sensorKinds)
++    {
++        if (kind.prefix == prefix)
++        {
++            return &kind;
++        }
++    }
++    return nullptr;
++}
++
++// Everything derived from the entity-manager configuration for one sensor.
++// Kept unmodified by the sensor so that a rescan can compare it against a
++// freshly parsed configuration and only recreate sensors that changed.
++struct I3cPidSensorParams
++{
++    std::string name;
++    std::string label; // e.g. "temp1", matches the threshold Label
++    const SensorKind* kind = nullptr;
++    double minValue = 0.0;
++    double maxValue = 0.0;
++    float pollRate = 1.0F;
++    PowerState powerState = PowerState::always;
++    std::vector<thresholds::Threshold> thresholds;
++    // Number of ThresholdsN interfaces in the whole record. Several channels
++    // share one record, so a threshold written over D-Bus is persisted to the
++    // ThresholdsN entry whose Label matches, see thresholds::persistThreshold.
++    size_t configThresholdCount = 0;
++
++    bool operator==(const I3cPidSensorParams& other) const = default;
++};
++
++class I3cPidSensor :
++    public Sensor,
++    public std::enable_shared_from_this<I3cPidSensor>
++{
++  public:
++    I3cPidSensor(const std::string& path, const std::string& objectType,
++                 sdbusplus::asio::object_server& objectServer,
++                 std::shared_ptr<sdbusplus::asio::connection>& conn,
++                 boost::asio::io_context& io, const I3cPidSensorParams& params,
++                 const std::string& sensorConfiguration);
++    ~I3cPidSensor() override;
++    void setupRead();
++
++    // True if the opened sysfs file no longer is the one at 'path', e.g. the
++    // I3C device went away while the host was off and the kernel re-created
++    // the hwmon device under the same name.
++    bool isStale();
++
++    const std::string& getPath() const
++    {
++        return path;
++    }
++
++    const I3cPidSensorParams& getParams() const
++    {
++        return params;
++    }
++
++  private:
++    // Ordering is important here; readBuf is first so that it's not destroyed
++    // while async operations from other member fields might still be using it.
++    std::array<char, 128> readBuf{};
++    sdbusplus::asio::object_server& objServer;
++    boost::asio::random_access_file inputDev;
++    boost::asio::steady_timer waitTimer;
++    std::string path;
++    I3cPidSensorParams params;
++    unsigned int sensorPollMs;
++
++    void handleResponse(const boost::system::error_code& err, size_t bytesRead);
++    void restartRead();
++    void checkThresholds() override;
++};
+diff --git a/src/i3c-pid-dev/meson.build b/src/i3c-pid-dev/meson.build
+new file mode 100644
+index 0000000..fce4136
+--- /dev/null
++++ b/src/i3c-pid-dev/meson.build
+@@ -0,0 +1,10 @@
++src_inc = include_directories('..')
++
++executable(
++    'i3cpiddevsensor',
++    'I3cPidMain.cpp',
++    'I3cPidSensor.cpp',
++    dependencies: [default_deps, thresholds_dep, utils_dep],
++    include_directories: src_inc,
++    install: true,
++)
+-- 
+2.43.0
+

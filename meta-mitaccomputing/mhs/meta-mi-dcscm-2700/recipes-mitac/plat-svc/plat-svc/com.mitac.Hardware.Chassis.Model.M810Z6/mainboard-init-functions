@@ -1,0 +1,188 @@
+#!/bin/bash -e
+LIBPATH=/usr/libexec
+source $LIBPATH/mitac-common-functions
+
+PLATFORM_COMPACT_NAME="com.mitac.Hardware.Chassis.Model.M810Z6"
+MB_LIB_PATH="$LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME"
+# YOU may consider to load different device tree according to part number.
+KERNEL_DTS_FN=aspeed-bmc-mitac-m2810z6-r04
+FDFFILE="conf-$KERNEL_DTS_FN.dtb"
+
+DO_REBOOT=0
+
+refresh-uboot-arg () {
+    set +e
+    #$1: ARG NAME
+    #$2: Expectation
+    current=`fw_printenv $1 -n`
+    if [ "$current" != "$2" ]; then
+        echo "Updating $1"
+        fw_setenv $1 $2
+        echo "Current $1: <$current>"
+        echo "New $1: <$2>"
+        DO_REBOOT=1
+    else
+        echo "No need to update $1."
+    fi
+    set -e
+}
+
+init-uboot() {
+    echo "mainboard-init-functions: init-uboot ($VER)"
+    # BOOTCMD="mw.l 0x1e6e251c 00001d00; run bootspi"
+    BOOTCMD="run bootspi"
+    #refresh-uboot-arg bootcmd "$BOOTCMD"
+    refresh-uboot-arg fdtfile "$FDFFILE"
+    #To make sure LTPI link well trained.
+    refresh-uboot-arg ltpi_link_enhancement "yes"
+
+    # To make booting with selected DTB configuration.
+    # To avoid bmc hung at u-boot due to incorrect config from upgrade and downgrade of firmware, default option is mandatory.
+    BOOTSPI="fdt addr 20100000 && fdt header get fitsize totalsize && cp.b 20100000 \${loadaddr} \${fitsize} && bootm \${loadaddr}#\${fdtfile}; echo Booting with default DTB; bootm; echo Error loading kernel FIT image"
+    # refresh-uboot-arg bootspi "$BOOTSPI"
+
+    echo "Update MAC Address if necessary."
+    set +e
+    source $LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME/mainboard_env.sh
+    get_mac_addr_from_fru 0 MACADDR0
+    if [ $? == 0 ]; then
+        echo "Update ethaddr"
+        refresh-uboot-arg ethaddr "$MACADDR0"
+    fi
+
+    get_mac_addr_from_fru 1 MACADDR1
+    if [ $? == 0 ]; then
+        echo "Update eth2addr"
+        refresh-uboot-arg eth2addr "$MACADDR1"
+    fi
+    set -e
+    #
+    if [ "$DO_REBOOT" == 1 ]; then
+        echo "Reboot as args changed."
+        fw_setenv profile "$PROFILE_ID"
+        reboot
+    fi
+}
+
+init-kernel() {
+    echo "mainboard-init-functions: init-kernel ($VER)"
+}
+
+init-fancb-max31790() {
+    set +e
+    # MAX31790
+    FanConfReg=("0x02" "0x03" "0x04" "0x05" "0x06" "0x07")
+    FanConfVal=("0x08" "0x09" "0x08" "0x08" "0x09" "0x08")
+
+    FanBus="14"
+
+    I2cSet="i2cset -f -y "
+    I2cGet="i2cget -f -y "
+
+    FanCtrlAddrs=(0x28)
+
+    for FanAddr in "${FanCtrlAddrs[@]}"; do
+        echo $FanAddr>/sys/bus/i2c/devices/i2c-$FanBus/delete_device
+        for i in "${!FanConfReg[@]}"; do
+            cmd="$I2cSet $FanBus $FanAddr ${FanConfReg[i]} ${FanConfVal[i]}"
+            $cmd
+        done
+        echo "max31790 $FanAddr">/sys/bus/i2c/devices/i2c-$FanBus/new_device
+    done
+
+    sleep 1
+    mapfile array < <(ls /sys/bus/i2c/devices/11-002?/hwmon/*/pwm?)
+    for i in "${array[@]}"
+    do
+        echo $i
+        sh -c "echo '10'>$i"
+    done
+    set -e
+
+}
+
+init-fancb() {
+    init-fancb-max31790
+}
+
+init-interposer() {
+    # Update ADM 1281 PMON_CONFIG register to enabled sampling for READ_VOUT and READ_TEMPERATURE_1.
+
+    # TODO: Read GPIO to dientify Node ID.
+    # Node 0 only
+    set +e
+    i2cset -y 9 0x13 0xd4 0x71e w
+    i2cset -y 9 0x44 0xd4 0x71e w
+    # Node 1 only
+    i2cset -y 9 0x40 0xd4 0x71e w
+    i2cset -y 9 0x45 0xd4 0x71e w
+    set -e
+}
+
+release-cpu-rsmrst() {
+    set +e
+	CPU0_RSMRST_N=`gpiofind RST_RSMRST_N`
+	if [ ! -z "$CPU0_RSMRST_N" ]; then
+			echo "CPU0_RSMRST_N is negative logic: $CPU0_RSMRST_N"
+			gpioset $CPU0_RSMRST_N=1
+	else
+			echo "ERROR: CPU0_RSMRST_N is not declared in device tree. Double check CPU RESET LED."
+	fi
+    set -e
+}
+
+enable-usb-pwr() {
+    set +e
+	EN_USB_PWR=`gpiofind PWREN_USB_PWR_BMC`
+	if [ ! -z "$EN_USB_PWR" ]; then
+			echo "PWREN_USB_PWR_BMC is positive logic: $EN_USB_PWR"
+			gpioset $EN_USB_PWR=1
+	else
+			echo "WARNING: PWREN_USB_PWR_BMC is not declared in device tree. USB Port might not functional."
+	fi
+    set -e
+}
+
+
+init-peripheral() {
+    echo "mainboard-init-functions: init-peripheral ($VER)"
+    init-fancb
+    init-interposer
+    enable-usb-pwr
+    release-cpu-rsmrst
+
+    # MAGIC GPIO in LTPI GPIO. WITHOUT THIS CPU RESET WILL BE LATCHED TO LOW.
+    LGPIO0AC_REG=0x14c34cac
+    devmem $LGPIO0AC_REG 32 0x00000043
+}
+
+notify-node-ready() {
+	NODE_READY_N=`gpiofind node-ready-n`
+	if [ ! -z "$NODE_READY_N" ]; then
+			echo "NODE_READY_N is negative logic: $NODE_READY_N"
+			gpioset $NODE_READY_N=0
+	else
+			echo "NODE_READY_N is not declared in device tree."
+	fi
+}
+
+init-service() {
+    echo "mainboard-init-functions: init-service ($VER)"
+    get_platform_id PLATFORM_ID
+    PLATFORM_SHORT_ID=${PLATFORM_ID::6}
+    PLATFORM_COMPACT_NAME="com.mitac.Hardware.Chassis.Model.$PLATFORM_SHORT_ID"
+    ln -s $LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME/mainboard_env.sh /tmp/mainboard_env.sh
+
+    # Create symbolic link according to system.
+    # ln -s $LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME/MRD_default.json /tmp/MRD_System.json
+    ln -s $LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME/MRD_M810Z6.json /tmp/MRD_System.json
+
+    source $LIBPATH/plat-svc/$PLATFORM_COMPACT_NAME/spd_link.sh
+
+    launch_amd_common_service
+
+    # M2810Z6 use GPIO pins to render post code.
+    systemctl start set-post-code-led.service
+
+	notify-node-ready
+}

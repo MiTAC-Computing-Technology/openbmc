@@ -1,0 +1,27 @@
+From 27a36478dffee0477f005c371ef2b7293469c514 Mon Sep 17 00:00:00 2001
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Thu, 24 Sep 2026 01:37:47 +0000
+Subject: [PATCH] Fix error when changing PID properties via DBus
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/entity_manager/entity_manager.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/entity_manager/entity_manager.cpp b/src/entity_manager/entity_manager.cpp
+index c81822e..d7dea9a 100644
+--- a/src/entity_manager/entity_manager.cpp
++++ b/src/entity_manager/entity_manager.cpp
+@@ -370,6 +370,9 @@ void postToDbus(const nlohmann::json& newConfiguration,
+                 }
+             }
+ 
++            jsonPointerPath =
++                jsonPointerPathBoard + std::to_string(exposesIndex);
++
+             std::shared_ptr<sdbusplus::asio::dbus_interface> itemIface =
+                 dbus_interface::createInterface(
+                     objServer, ifacePath,
+-- 
+2.45.2
+

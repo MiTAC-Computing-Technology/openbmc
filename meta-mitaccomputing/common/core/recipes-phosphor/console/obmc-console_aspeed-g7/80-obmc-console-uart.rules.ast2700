@@ -1,0 +1,9 @@
+# ----------------------------------------------------
+# MiOBMC UART Console Configuration
+# Project: AST2700
+# Last Updated: 2026/08/31
+# ----------------------------------------------------
+SUBSYSTEM=="tty", ATTRS{iomem_base}=="0x14C33000", ENV{SYSTEMD_WANTS}="obmc-console@ttyS0", TAG+="systemd"
+SUBSYSTEM=="tty", ATTRS{iomem_base}=="0x14C33100", ENV{SYSTEMD_WANTS}="obmc-console@ttyS1", TAG+="systemd"
+SUBSYSTEM=="tty", ATTRS{iomem_base}=="0x14C33200", ENV{SYSTEMD_WANTS}="obmc-console@ttyS2", TAG+="systemd"
+SUBSYSTEM=="tty", ATTRS{iomem_base}=="0x14C33300", ENV{SYSTEMD_WANTS}="obmc-console@ttyS3", TAG+="systemd"

@@ -1,0 +1,970 @@
+From 693eb0c560c535760685bb2c06cc787d7d45fb7f Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Tue, 13 Oct 2026 08:01:32 +0000
+Subject: [PATCH 2/2] dbus-sensors: Use per-sensor threads for I3C PID hwmon.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ README.md                                     |  82 +++++
+ meson.options                                 |   6 +
+ service_files/meson.build                     |   3 +-
+ ...yz.openbmc_project.i3cpiddevsensor.service |  13 +
+ src/i3c-pid-dev/I3cPidMain.cpp                |  57 +++-
+ src/i3c-pid-dev/I3cPidReader.cpp              | 297 ++++++++++++++++++
+ src/i3c-pid-dev/I3cPidReader.hpp              |  75 +++++
+ src/i3c-pid-dev/I3cPidSensor.cpp              |  96 +++---
+ src/i3c-pid-dev/I3cPidSensor.hpp              |  17 +-
+ src/i3c-pid-dev/meson.build                   |   3 +-
+ src/meson.build                               |   4 +
+ 11 files changed, 574 insertions(+), 79 deletions(-)
+ create mode 100644 service_files/xyz.openbmc_project.i3cpiddevsensor.service
+ create mode 100644 src/i3c-pid-dev/I3cPidReader.cpp
+ create mode 100644 src/i3c-pid-dev/I3cPidReader.hpp
+
+diff --git a/README.md b/README.md
+index 1920d6e..a212355 100644
+--- a/README.md
++++ b/README.md
+@@ -125,3 +125,85 @@ for any ADC entity-manager objects, look up their "Index" value, and try to
+ match that with the hwmon inY_input files. When it finds a match it will create
+ a d-bus sensor under the xyz.openbmc_project.ADCSensor service. The sensor will
+ be periodically updated based on readings from the hwmon file.
++
++### I3C Sensors
++
++Hwmon temperature sensors attached to an I3C bus (for example DDR5 SPD hubs
++`SPD5118`, NXP `P3T1755` / `P3T1085`) are handled by `hwmontempsensor` the same
++way as I2C sensors, with these differences:
++
++- I3C devices are enumerated by the I3C controller driver (DAA / hot-join), not
++  by userspace. dbus-sensors never writes `new_device` / `delete_device` for
++  them; the kernel must have bound a driver which registers a hwmon device.
++- A device is identified by its I3C bus number and its 48-bit Provisioned ID
++  (PID) rather than a 7-bit address. The kernel names it `<bus>-<pid>` in
++  sysfs, e.g. `/sys/bus/i3c/devices/0-4cc51180000`.
++- In the entity-manager configuration, `Bus` is the I3C bus number (`i3c-N`)
++  and `Address` is the PID. Any `Address` larger than `0x3ff` is treated as an
++  I3C PID. `Address` may be given as a number or as a hex string, and `Bus` is
++  mandatory (`MuxChannel` is not supported for I3C).
++
++```json
++{
++    "Address": "0x04CC51180000",
++    "Bus": 0,
++    "Name": "DIMM_A0_Temp",
++    "PowerState": "On",
++    "Thresholds": [
++        {
++            "Direction": "greater than",
++            "Name": "upper critical",
++            "Severity": 1,
++            "Value": 85
++        }
++    ],
++    "Type": "SPD5118"
++}
++```
++
++The PID of each enumerated device can be found with
++`ls /sys/bus/i3c/devices/` or `cat /sys/bus/i3c/devices/<dev>/pid`.
++
++### I3C PID Device Sensors
++
++`i3cpiddevsensor` (service `xyz.openbmc_project.I3cPidDevSensor`) publishes
++every hwmon channel of an I3C device, such as AMD SB-TSI and SB-RMI, from an
++`I3C_PID` record. Like `hwmontempsensor` it never creates or rescans I3C
++devices; it waits for them to be enumerated.
++
++- `Bus` is the I3C bus number. `Pid` is an allowlist of PIDs. The service
++  searches `/sys/bus/i3c/devices/<Bus>-*` and compares each device's `pid`
++  attribute (hex) numerically against the list. The first configured PID
++  that is present wins.
++- Each `<prefix>N_input` file of the device's hwmon directory is a channel
++  with label `<prefix>N` (`temp1`, `power1`, `curr1`, `in0`, `fan1`). A sensor
++  is only created for channels with a `<label>_Name`. `<label>_Min` and
++  `<label>_Max` are optional and use the converted unit. Thresholds apply to a
++  channel when their `Label` equals the channel label.
++- `PollRate` defaults to 1 second, `PowerState` to `Always`. While the host is
++  not in `PowerState` the sensor reads NaN. Read errors only mark the sensor
++  non-functional; it is never removed for that reason.
++- Devices that show up later, for example after the host boots, are picked up
++  when the power state changes, and by a 10 second rescan that runs while a
++  configured device is missing.
++
++```json
++{
++    "Bus": 5,
++    "Name": "CPU0_SBRMI",
++    "Pid": ["0x1118"],
++    "PowerState": "On",
++    "Thresholds": [
++        {
++            "Direction": "greater than",
++            "Label": "temp1",
++            "Name": "upper critical",
++            "Severity": 1,
++            "Value": 85
++        }
++    ],
++    "Type": "I3C_PID",
++    "power1_Name": "CPU0_Power",
++    "temp1_Name": "DIMM_A0_Temp"
++}
++```
+diff --git a/meson.options b/meson.options
+index 407ce0b..74029b4 100644
+--- a/meson.options
++++ b/meson.options
+@@ -28,6 +28,12 @@ option(
+     value: 'enabled',
+     description: 'Enable HWMON temperature sensor.',
+ )
++option(
++    'i3c-pid-dev',
++    type: 'feature',
++    value: 'enabled',
++    description: 'Enable I3C PID device (hwmon) sensor.',
++)
+ option(
+     'intrusion',
+     type: 'feature',
+diff --git a/service_files/meson.build b/service_files/meson.build
+index 08be0bc..786608e 100644
+--- a/service_files/meson.build
++++ b/service_files/meson.build
+@@ -11,7 +11,8 @@ unit_files = [
+     ['external', 'xyz.openbmc_project.externalsensor.service'],
+     ['fan', 'xyz.openbmc_project.fansensor.service'],
+     ['hwmon-temp', 'xyz.openbmc_project.hwmontempsensor.service'],
+-    ['intel-cpu', 'xyz.openbmc_project.intelcpusensor.service'],
++    ['i3c-pid-dev', 'xyz.openbmc_project.i3cpiddevsensor.service'],
++    ['intel-cpu', 'xyz.openbmc_project.intelcpusensor.service'],
+     ['intrusion', 'xyz.openbmc_project.intrusionsensor.service'],
+     ['ipmb', 'xyz.openbmc_project.ipmbsensor.service'],
+     ['leakdetector', 'xyz.openbmc_project.leakdetector.service'],
+diff --git a/service_files/xyz.openbmc_project.i3cpiddevsensor.service b/service_files/xyz.openbmc_project.i3cpiddevsensor.service
+new file mode 100644
+index 0000000..334d600
+--- /dev/null
++++ b/service_files/xyz.openbmc_project.i3cpiddevsensor.service
+@@ -0,0 +1,13 @@
++[Unit]
++Description=I3C PID Device Sensor
++StopWhenUnneeded=false
++Requires=xyz.openbmc_project.EntityManager.service
++After=xyz.openbmc_project.EntityManager.service
++
++[Service]
++Restart=always
++RestartSec=5
++ExecStart=/usr/bin/i3cpiddevsensor
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/src/i3c-pid-dev/I3cPidMain.cpp b/src/i3c-pid-dev/I3cPidMain.cpp
+index 81abd13..d840929 100644
+--- a/src/i3c-pid-dev/I3cPidMain.cpp
++++ b/src/i3c-pid-dev/I3cPidMain.cpp
+@@ -1,3 +1,4 @@
++#include "I3cPidReader.hpp"
+ #include "I3cPidSensor.hpp"
+ #include "SensorPaths.hpp"
+ #include "Thresholds.hpp"
+@@ -85,6 +86,23 @@ using SensorKey = std::pair<std::string, std::string>;
+ using SensorMap =
+     boost::container::flat_map<SensorKey, std::shared_ptr<I3cPidSensor>>;
+ 
++// One reader thread per I3C device path, kept for the process lifetime and
++// reused when the device is enumerated again.
++using ReaderMap =
++    boost::container::flat_map<std::string, std::shared_ptr<I3cPidReader>>;
++
++static std::shared_ptr<I3cPidReader> getReader(
++    boost::asio::io_context& io, ReaderMap& readers,
++    const std::string& devicePath)
++{
++    auto& reader = readers[devicePath];
++    if (!reader)
++    {
++        reader = std::make_shared<I3cPidReader>(io, devicePath);
++    }
++    return reader;
++}
++
+ static std::vector<I3cPidRecord> parseRecords(
+     const ManagedObjectType& sensorConfigurations)
+ {
+@@ -458,6 +476,7 @@ struct WantedSensor
+     I3cPidSensorParams params;
+     const I3cPidRecord* record = nullptr;
+     HwmonChannel channel;
++    std::string devicePath;
+ };
+ 
+ // Brings 'sensors' in line with the configuration and the devices currently
+@@ -465,7 +484,7 @@ struct WantedSensor
+ // sensor could not be created, so the caller should retry later.
+ static bool reconcileSensors(
+     boost::asio::io_context& io, sdbusplus::asio::object_server& objectServer,
+-    SensorMap& sensors,
++    SensorMap& sensors, ReaderMap& readers,
+     std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
+     const ManagedObjectType& sensorConfigurations, bool configChanged)
+ {
+@@ -533,7 +552,8 @@ static bool reconcileSensors(
+             wanted.push_back(WantedSensor{{record.configPath, channel.label},
+                                           std::move(*params),
+                                           &record,
+-                                          channel});
++                                          channel,
++                                          device->devicePath.string()});
+         }
+     }
+ 
+@@ -625,7 +645,8 @@ static bool reconcileSensors(
+         {
+             auto sensor = std::make_shared<I3cPidSensor>(
+                 want->channel.inputPath, sensorType, objectServer,
+-                dbusConnection, io, params, want->record->configPath);
++                dbusConnection, io, getReader(io, readers, want->devicePath),
++                params, want->record->configPath);
+             sensor->setupRead();
+             lg2::info("Created sensor '{NAME}' from '{FILE}'", "NAME",
+                       sensor->name, "FILE", want->channel.inputPath);
+@@ -646,19 +667,19 @@ static bool reconcileSensors(
+ 
+ static void createSensors(
+     boost::asio::io_context& io, sdbusplus::asio::object_server& objectServer,
+-    SensorMap& sensors,
++    SensorMap& sensors, ReaderMap& readers,
+     std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
+     boost::asio::steady_timer& retryTimer, bool configChanged)
+ {
+     auto getter = std::make_shared<GetSensorConfiguration>(
+         dbusConnection,
+-        [&io, &objectServer, &sensors, &dbusConnection, &retryTimer,
++        [&io, &objectServer, &sensors, &readers, &dbusConnection, &retryTimer,
+          configChanged](const ManagedObjectType& sensorConfigurations) {
+             static bool retrying = false;
+ 
+-            bool retry =
+-                reconcileSensors(io, objectServer, sensors, dbusConnection,
+-                                 sensorConfigurations, configChanged);
++            bool retry = reconcileSensors(io, objectServer, sensors, readers,
++                                          dbusConnection, sensorConfigurations,
++                                          configChanged);
+             if (!retry)
+             {
+                 if (retrying)
+@@ -678,7 +699,7 @@ static void createSensors(
+             }
+             // this implicitly cancels a pending retry
+             retryTimer.expires_after(rescanRetryInterval);
+-            retryTimer.async_wait([&io, &objectServer, &sensors,
++            retryTimer.async_wait([&io, &objectServer, &sensors, &readers,
+                                    &dbusConnection, &retryTimer](
+                                       const boost::system::error_code& ec) {
+                 if (ec == boost::asio::error::operation_aborted)
+@@ -690,8 +711,8 @@ static void createSensors(
+                     lg2::error("retry timer error");
+                     return;
+                 }
+-                createSensors(io, objectServer, sensors, dbusConnection,
+-                              retryTimer, false);
++                createSensors(io, objectServer, sensors, readers,
++                              dbusConnection, retryTimer, false);
+             });
+         });
+     getter->getConfiguration(std::vector<std::string>{sensorType});
+@@ -760,26 +781,28 @@ int main()
+     objectServer.add_manager("/xyz/openbmc_project/sensors");
+     systemBus->request_name("xyz.openbmc_project.I3cPidDevSensor");
+ 
++    ReaderMap readers;
+     SensorMap sensors;
+     boost::asio::steady_timer retryTimer(io);
+ 
+     // Must be registered before any sensor exists: sensors install a no-op
+     // power match themselves, and only the first registration takes effect.
+-    auto powerCallBack = [&io, &objectServer, &sensors, &systemBus,
++    auto powerCallBack = [&io, &objectServer, &sensors, &readers, &systemBus,
+                           &retryTimer](PowerState /*type*/, bool state) {
+         // Devices behind the CPU may only enumerate once the host is up.
+         // Nothing to do when power goes away: sensors publish NaN by
+         // themselves and are kept.
+         if (state)
+         {
+-            createSensors(io, objectServer, sensors, systemBus, retryTimer,
+-                          false);
++            createSensors(io, objectServer, sensors, readers, systemBus,
++                          retryTimer, false);
+         }
+     };
+     setupPowerMatchCallback(systemBus, powerCallBack);
+ 
+     boost::asio::post(io, [&]() {
+-        createSensors(io, objectServer, sensors, systemBus, retryTimer, true);
++        createSensors(io, objectServer, sensors, readers, systemBus,
++                      retryTimer, true);
+     });
+ 
+     boost::asio::steady_timer filterTimer(io);
+@@ -804,8 +827,8 @@ int main()
+                     lg2::error("timer error");
+                     return;
+                 }
+-                createSensors(io, objectServer, sensors, systemBus, retryTimer,
+-                              true);
++                createSensors(io, objectServer, sensors, readers, systemBus,
++                              retryTimer, true);
+             });
+         };
+ 
+diff --git a/src/i3c-pid-dev/I3cPidReader.cpp b/src/i3c-pid-dev/I3cPidReader.cpp
+new file mode 100644
+index 0000000..fde93ce
+--- /dev/null
++++ b/src/i3c-pid-dev/I3cPidReader.cpp
+@@ -0,0 +1,297 @@
++#include "I3cPidReader.hpp"
++
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <FileHandle.hpp>
++#include <boost/asio/buffer.hpp>
++#include <boost/asio/error.hpp>
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/post.hpp>
++#include <boost/asio/read.hpp>
++#include <boost/container/flat_map.hpp>
++#include <phosphor-logging/lg2.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <system_error>
++#include <thread>
++#include <utility>
++
++namespace
++{
++
++// Wire format of the pipes. Both are well below PIPE_BUF, so every message
++// is written and read atomically.
++struct ReadRequest
++{
++    uint64_t id;
++    int32_t fd;
++    std::array<char, 16> label; // NUL terminated, for back-off and logging
++};
++
++struct ReadResponse
++{
++    uint64_t id;
++    int64_t value;
++    int32_t error; // 0 or errno
++    uint32_t reserved;
++};
++
++using Clock = std::chrono::steady_clock;
++
++// A timed-out read costs the full driver timeout (about 8 seconds), during
++// which nothing else on this device is read. After a timeout the device is
++// left alone for a growing period, so that the other channels queued behind
++// it are answered right away instead of timing out one after the other. A
++// single channel that keeps timing out (e.g. an unpopulated DIMM slot) is
++// backed off on its own, without holding back the healthy channels for long.
++constexpr std::chrono::seconds deviceBackoffMax(30);
++constexpr std::chrono::seconds channelBackoffMax(300);
++
++struct Backoff
++{
++    unsigned int failures = 0;
++    Clock::time_point retryAt;
++};
++
++std::chrono::seconds backoffFor(unsigned int failures,
++                                std::chrono::seconds limit)
++{
++    // 1, 2, 4, ... seconds
++    unsigned int shift = std::min(failures - 1U, 16U);
++    return std::min(std::chrono::seconds(1U << shift), limit);
++}
++
++bool readExact(int fd, void* data, size_t size)
++{
++    size_t done = 0;
++    while (done < size)
++    {
++        ssize_t rc = ::read(fd, static_cast<char*>(data) + done, size - done);
++        if (rc < 0 && errno == EINTR)
++        {
++            continue;
++        }
++        if (rc <= 0)
++        {
++            return false;
++        }
++        done += static_cast<size_t>(rc);
++    }
++    return true;
++}
++
++bool writeExact(int fd, const void* data, size_t size)
++{
++    size_t done = 0;
++    while (done < size)
++    {
++        ssize_t rc =
++            ::write(fd, static_cast<const char*>(data) + done, size - done);
++        if (rc < 0 && errno == EINTR)
++        {
++            continue;
++        }
++        if (rc <= 0)
++        {
++            return false;
++        }
++        done += static_cast<size_t>(rc);
++    }
++    return true;
++}
++
++// The blocking part: one pread() of the attribute, then parse it.
++void readValue(int fd, ReadResponse& resp)
++{
++    std::array<char, 128> buf{};
++    ssize_t rc = ::pread(fd, buf.data(), buf.size(), 0);
++    if (rc < 0)
++    {
++        resp.error = errno;
++        return;
++    }
++    const char* end = buf.data() + rc;
++    std::from_chars_result ret = std::from_chars(buf.data(), end, resp.value);
++    if (ret.ec != std::errc())
++    {
++        resp.error = EINVAL;
++    }
++}
++
++// Worker thread. Leaves when the request pipe is closed.
++void processReadRequests(const FileHandle& in, const FileHandle& out,
++                         const std::string& deviceName)
++{
++    Backoff device;
++    boost::container::flat_map<std::string, Backoff> channels;
++
++    while (true)
++    {
++        ReadRequest req{};
++        if (!readExact(in.handle(), &req, sizeof(req)))
++        {
++            return;
++        }
++        req.label.back() = '\0';
++        const std::string label(req.label.data());
++        Backoff& channel = channels[label];
++
++        ReadResponse resp{req.id, 0, 0, 0};
++        Clock::time_point now = Clock::now();
++        if (now < device.retryAt || now < channel.retryAt)
++        {
++            // skipped without touching the device
++            resp.error = ETIMEDOUT;
++        }
++        else
++        {
++            readValue(req.fd, resp);
++            now = Clock::now();
++            if (resp.error == ETIMEDOUT)
++            {
++                device.failures++;
++                channel.failures++;
++                std::chrono::seconds deviceWait =
++                    backoffFor(device.failures, deviceBackoffMax);
++                std::chrono::seconds channelWait =
++                    backoffFor(channel.failures, channelBackoffMax);
++                device.retryAt = now + deviceWait;
++                channel.retryAt = now + channelWait;
++                lg2::warning("I3C device '{DEVICE}' {LABEL} read timed out "
++                             "({COUNT} in a row), retrying the device in "
++                             "{DEVICE_WAIT}s and {LABEL} in {CHANNEL_WAIT}s",
++                             "DEVICE", deviceName, "LABEL", label, "COUNT",
++                             channel.failures, "DEVICE_WAIT",
++                             deviceWait.count(), "CHANNEL_WAIT",
++                             channelWait.count());
++            }
++            else if (resp.error == 0)
++            {
++                if (channel.failures != 0U)
++                {
++                    lg2::info("I3C device '{DEVICE}' {LABEL} answers again",
++                              "DEVICE", deviceName, "LABEL", label);
++                }
++                device = Backoff{};
++                channel = Backoff{};
++            }
++        }
++
++        if (!writeExact(out.handle(), &resp, sizeof(resp)))
++        {
++            return;
++        }
++    }
++}
++
++} // namespace
++
++I3cPidReader::I3cPidReader(boost::asio::io_context& io,
++                           const std::string& deviceName) :
++    io(io), reqOut(-1), respStream(io)
++{
++    static_assert(sizeof(ReadResponse) == std::tuple_size_v<decltype(respBuf)>);
++
++    std::array<int, 2> requestPipe{};
++    std::array<int, 2> responsePipe{};
++    if (::pipe2(requestPipe.data(), O_CLOEXEC) == -1)
++    {
++        throw std::system_error(errno, std::system_category(),
++                                "request pipe");
++    }
++    FileHandle reqIn(requestPipe[0]);
++    reqOut = FileHandle(requestPipe[1]);
++    // Requests are written from the io_context thread and must never block
++    // it; the pipe only ever holds one request per sensor.
++    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
++    if (::fcntl(reqOut.handle(), F_SETFL, O_NONBLOCK) == -1)
++    {
++        throw std::system_error(errno, std::system_category(),
++                                "request pipe O_NONBLOCK");
++    }
++
++    if (::pipe2(responsePipe.data(), O_CLOEXEC) == -1)
++    {
++        throw std::system_error(errno, std::system_category(),
++                                "response pipe");
++    }
++    respStream.assign(responsePipe[0]);
++    FileHandle respOut(responsePipe[1]);
++
++    thread = std::jthread([reqIn{std::move(reqIn)}, respOut{std::move(respOut)},
++                           deviceName]() {
++        processReadRequests(reqIn, respOut, deviceName);
++        lg2::error("Terminating read thread of I3C device '{DEVICE}'",
++                   "DEVICE", deviceName);
++    });
++
++    startResponseRead();
++}
++
++void I3cPidReader::read(const std::shared_ptr<FileHandle>& file,
++                        const std::string& label, Callback&& callback)
++{
++    ReadRequest req{};
++    req.id = nextId++;
++    req.fd = file->handle();
++    label.copy(req.label.data(), req.label.size() - 1);
++
++    if (!writeExact(reqOut.handle(), &req, sizeof(req)))
++    {
++        int error = errno;
++        lg2::error("Failed to queue read of {LABEL}: {ERROR}", "LABEL", label,
++                   "ERROR", strerror(error));
++        boost::asio::post(io, [callback{std::move(callback)}, error]() {
++            callback(error, 0);
++        });
++        return;
++    }
++    pending.emplace(req.id, Pending{file, std::move(callback)});
++}
++
++void I3cPidReader::startResponseRead()
++{
++    boost::asio::async_read(
++        respStream, boost::asio::buffer(respBuf),
++        [this](const boost::system::error_code& ec, std::size_t /*bytes*/) {
++            if (ec == boost::asio::error::operation_aborted)
++            {
++                return; // we're being destroyed
++            }
++            if (ec)
++            {
++                lg2::error("I3C read thread response error: {ERROR}", "ERROR",
++                           ec.message());
++                return;
++            }
++            handleResponse();
++            startResponseRead();
++        });
++}
++
++void I3cPidReader::handleResponse()
++{
++    ReadResponse resp{};
++    std::memcpy(&resp, respBuf.data(), sizeof(resp));
++
++    auto findPending = pending.find(resp.id);
++    if (findPending == pending.end())
++    {
++        lg2::error("Unexpected I3C read response {ID}", "ID", resp.id);
++        return;
++    }
++    // The file is released here, after the worker is done with it.
++    Pending done = std::move(findPending->second);
++    pending.erase(findPending);
++    done.callback(resp.error, resp.value);
++}
+diff --git a/src/i3c-pid-dev/I3cPidReader.hpp b/src/i3c-pid-dev/I3cPidReader.hpp
+new file mode 100644
+index 0000000..98ed494
+--- /dev/null
++++ b/src/i3c-pid-dev/I3cPidReader.hpp
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <FileHandle.hpp>
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/posix/stream_descriptor.hpp>
++#include <boost/container/flat_map.hpp>
++
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <thread>
++
++// Reads the sysfs attributes of one I3C device on a dedicated thread.
++//
++// A read of an SBRMI/SBTSI hwmon attribute performs the I3C transfer inside
++// read(2), and blocks for the whole driver timeout (about 8 seconds) when the
++// device does not answer. Neither io_uring nor asio guarantee that such a
++// read is kept off the calling thread, and while the io_context is blocked
++// the service cannot answer D-Bus, which stalls bmcweb and every Redfish
++// client polling sensors. Requests and responses therefore travel through
++// pipes to a worker thread, following the pattern of NVMeBasicContext; only
++// the worker ever calls read() on an attribute.
++//
++// One reader per device (not per bus) so that a device timing out does not
++// hold back the readings of another device on the same bus.
++//
++// Readers are created once per device path and kept for the lifetime of the
++// process, so the worker thread is never joined from the io_context.
++class I3cPidReader
++{
++  public:
++    // Runs on the io_context thread, 'error' is 0 or an errno value.
++    using Callback = std::function<void(int error, int64_t value)>;
++
++    I3cPidReader(boost::asio::io_context& io, const std::string& deviceName);
++    I3cPidReader(const I3cPidReader&) = delete;
++    I3cPidReader& operator=(const I3cPidReader&) = delete;
++    I3cPidReader(I3cPidReader&&) = delete;
++    I3cPidReader& operator=(I3cPidReader&&) = delete;
++    ~I3cPidReader() = default;
++
++    // Queues a read of 'file' at offset 0. 'label' (e.g. "temp1") identifies
++    // the channel for timeout back-off and logging. 'file' is kept open until
++    // the read completed, even if the caller lets go of it.
++    void read(const std::shared_ptr<FileHandle>& file, const std::string& label,
++              Callback&& callback);
++
++  private:
++    struct Pending
++    {
++        std::shared_ptr<FileHandle> file;
++        Callback callback;
++    };
++
++    void startResponseRead();
++    void handleResponse();
++
++    boost::asio::io_context& io;
++    uint64_t nextId = 0;
++
++    // Destroyed after the thread has been joined, so a file is never closed
++    // while the worker reads from it.
++    boost::container::flat_map<uint64_t, Pending> pending;
++
++    // Initialised before and destructed after the pipe ends below: closing
++    // the request pipe is what makes the worker leave its loop, see
++    // NVMeBasicContext.
++    std::jthread thread;
++
++    FileHandle reqOut;
++    boost::asio::posix::stream_descriptor respStream;
++    std::array<char, 24> respBuf{};
++};
+diff --git a/src/i3c-pid-dev/I3cPidSensor.cpp b/src/i3c-pid-dev/I3cPidSensor.cpp
+index fdefdc4..e2cd387 100644
+--- a/src/i3c-pid-dev/I3cPidSensor.cpp
++++ b/src/i3c-pid-dev/I3cPidSensor.cpp
+@@ -1,21 +1,23 @@
+ #include "I3cPidSensor.hpp"
+ 
++#include "I3cPidReader.hpp"
+ #include "SensorPaths.hpp"
+ #include "Thresholds.hpp"
+ #include "Utils.hpp"
+ #include "sensor.hpp"
+ 
++#include <fcntl.h>
+ #include <sys/stat.h>
+ 
+-#include <boost/asio/buffer.hpp>
++#include <FileHandle.hpp>
+ #include <boost/asio/error.hpp>
+ #include <boost/asio/io_context.hpp>
+-#include <boost/asio/random_access_file.hpp>
++#include <boost/asio/steady_timer.hpp>
+ #include <phosphor-logging/lg2.hpp>
+ #include <sdbusplus/asio/connection.hpp>
+ #include <sdbusplus/asio/object_server.hpp>
+ 
+-#include <charconv>
++#include <cerrno>
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+@@ -31,26 +33,33 @@ static constexpr const char* sensorPathPrefix = "/xyz/openbmc_project/sensors/";
+ // https://www.kernel.org/doc/Documentation/hwmon/sysfs-interface
+ // The SensorKind table holds the divisor for each channel prefix.
+ //
+-// Note on blocking: reading an SBRMI/SBTSI attribute makes the kernel perform
+-// an I3C transfer inside the sysfs read, which can take a while or stall when
+-// the CPU is not responding. The file is opened once and read with
+-// random_access_file, which this project builds on io_uring
+-// (BOOST_ASIO_HAS_IO_URING); kernfs files can't be read non-blocking, so
+-// io_uring hands the read to a kernel worker and the io_context is not blocked.
+-// Only one read is issued per poll period, at offset 0, without re-opening.
++// The attribute is opened once here, but never read on the io_context
++// thread: reading an SBRMI/SBTSI attribute performs an I3C transfer that can
++// block for the whole driver timeout, see I3cPidReader. One read is queued per
++// poll period, and the next period only starts once it has completed.
++
++static std::shared_ptr<FileHandle> openInput(const std::string& path)
++{
++    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
++    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++    {
++        throw std::system_error(errno, std::system_category(), path);
++    }
++    return std::make_shared<FileHandle>(fd);
++}
+ 
+ I3cPidSensor::I3cPidSensor(
+     const std::string& path, const std::string& objectType,
+     sdbusplus::asio::object_server& objectServer,
+     std::shared_ptr<sdbusplus::asio::connection>& conn,
+-    boost::asio::io_context& io, const I3cPidSensorParams& params,
+-    const std::string& sensorConfiguration) :
++    boost::asio::io_context& io, const std::shared_ptr<I3cPidReader>& reader,
++    const I3cPidSensorParams& params, const std::string& sensorConfiguration) :
+     Sensor(escapeName(params.name),
+            std::vector<thresholds::Threshold>(params.thresholds),
+            sensorConfiguration, objectType, false, false, params.maxValue,
+            params.minValue, conn, params.powerState),
+-    objServer(objectServer),
+-    inputDev(io, path, boost::asio::random_access_file::read_only),
++    objServer(objectServer), reader(reader), inputDev(openInput(path)),
+     waitTimer(io), path(path), params(params),
+     sensorPollMs(static_cast<unsigned int>(params.pollRate * 1000))
+ {
+@@ -58,7 +67,8 @@ I3cPidSensor::I3cPidSensor(
+                            sensor_paths::getPathForUnits(params.kind->unit) +
+                            "/" + name;
+ 
+-    sensorInterface = objectServer.add_interface(dbusPath, sensorValueInterface);
++    sensorInterface =
++        objectServer.add_interface(dbusPath, sensorValueInterface);
+ 
+     for (const auto& threshold : thresholds)
+     {
+@@ -75,8 +85,8 @@ I3cPidSensor::I3cPidSensor(
+ 
+ I3cPidSensor::~I3cPidSensor()
+ {
+-    // close the input dev to cancel async operations
+-    inputDev.close();
++    // A read still in flight keeps inputDev open until it completes; its
++    // callback only holds a weak reference and is dropped then.
+     waitTimer.cancel();
+ 
+     for (const auto& iface : thresholdInterfaces)
+@@ -91,7 +101,7 @@ bool I3cPidSensor::isStale()
+ {
+     struct stat opened{};
+     struct stat current{};
+-    if (fstat(inputDev.native_handle(), &opened) != 0)
++    if (fstat(inputDev->handle(), &opened) != 0)
+     {
+         return true;
+     }
+@@ -115,15 +125,14 @@ void I3cPidSensor::setupRead()
+     }
+ 
+     std::weak_ptr<I3cPidSensor> weakRef = weak_from_this();
+-    inputDev.async_read_some_at(
+-        0, boost::asio::buffer(readBuf),
+-        [weakRef](const boost::system::error_code& ec, std::size_t bytesRead) {
+-            std::shared_ptr<I3cPidSensor> self = weakRef.lock();
+-            if (self)
+-            {
+-                self->handleResponse(ec, bytesRead);
+-            }
+-        });
++    reader->read(inputDev, params.label,
++                 [weakRef](int error, int64_t value) {
++                     std::shared_ptr<I3cPidSensor> self = weakRef.lock();
++                     if (self)
++                     {
++                         self->handleResponse(error, value);
++                     }
++                 });
+ }
+ 
+ void I3cPidSensor::restartRead()
+@@ -144,34 +153,15 @@ void I3cPidSensor::restartRead()
+     });
+ }
+ 
+-void I3cPidSensor::handleResponse(const boost::system::error_code& err,
+-                                  size_t bytesRead)
++void I3cPidSensor::handleResponse(int error, int64_t value)
+ {
+-    if ((err == boost::asio::error::operation_aborted) ||
+-        (err == boost::system::errc::bad_file_descriptor))
+-    {
+-        lg2::info("I3C PID sensor '{NAME}' stopped reading '{PATH}'", "NAME",
+-                  name, "PATH", path);
+-        return; // we're being destroyed
+-    }
+-
+-    // Any other error (EIO from SBRMI, ENODEV once the device is gone) only
+-    // counts against the sensor; it stays on D-Bus and keeps polling, and a
+-    // rescan re-opens it when the device comes back.
+-    if (!err)
++    // Any error (EIO from SBRMI, ETIMEDOUT from a device that does not
++    // answer, ENODEV once the device is gone) only counts against the
++    // sensor; it stays on D-Bus and keeps polling, and a rescan re-opens it
++    // when the device comes back.
++    if (error == 0)
+     {
+-        const char* bufEnd = readBuf.data() + bytesRead;
+-        int64_t nvalue = 0;
+-        std::from_chars_result ret =
+-            std::from_chars(readBuf.data(), bufEnd, nvalue);
+-        if (ret.ec != std::errc())
+-        {
+-            incrementError();
+-        }
+-        else
+-        {
+-            updateValue(static_cast<double>(nvalue) / params.kind->scale);
+-        }
++        updateValue(static_cast<double>(value) / params.kind->scale);
+     }
+     else
+     {
+diff --git a/src/i3c-pid-dev/I3cPidSensor.hpp b/src/i3c-pid-dev/I3cPidSensor.hpp
+index 97449ff..b355587 100644
+--- a/src/i3c-pid-dev/I3cPidSensor.hpp
++++ b/src/i3c-pid-dev/I3cPidSensor.hpp
+@@ -1,18 +1,20 @@
+ #pragma once
+ 
++#include "I3cPidReader.hpp"
+ #include "SensorPaths.hpp"
+ #include "Thresholds.hpp"
+ #include "Utils.hpp"
+ #include "sensor.hpp"
+ 
++#include <FileHandle.hpp>
+ #include <boost/asio/io_context.hpp>
+-#include <boost/asio/random_access_file.hpp>
+ #include <boost/asio/steady_timer.hpp>
+ #include <sdbusplus/asio/connection.hpp>
+ #include <sdbusplus/asio/object_server.hpp>
+ 
+ #include <array>
+ #include <cstddef>
++#include <cstdint>
+ #include <memory>
+ #include <string>
+ #include <string_view>
+@@ -87,7 +89,9 @@ class I3cPidSensor :
+     I3cPidSensor(const std::string& path, const std::string& objectType,
+                  sdbusplus::asio::object_server& objectServer,
+                  std::shared_ptr<sdbusplus::asio::connection>& conn,
+-                 boost::asio::io_context& io, const I3cPidSensorParams& params,
++                 boost::asio::io_context& io,
++                 const std::shared_ptr<I3cPidReader>& reader,
++                 const I3cPidSensorParams& params,
+                  const std::string& sensorConfiguration);
+     ~I3cPidSensor() override;
+     void setupRead();
+@@ -108,17 +112,16 @@ class I3cPidSensor :
+     }
+ 
+   private:
+-    // Ordering is important here; readBuf is first so that it's not destroyed
+-    // while async operations from other member fields might still be using it.
+-    std::array<char, 128> readBuf{};
+     sdbusplus::asio::object_server& objServer;
+-    boost::asio::random_access_file inputDev;
++    std::shared_ptr<I3cPidReader> reader;
++    // Shared with the reader while a read is in flight.
++    std::shared_ptr<FileHandle> inputDev;
+     boost::asio::steady_timer waitTimer;
+     std::string path;
+     I3cPidSensorParams params;
+     unsigned int sensorPollMs;
+ 
+-    void handleResponse(const boost::system::error_code& err, size_t bytesRead);
++    void handleResponse(int error, int64_t value);
+     void restartRead();
+     void checkThresholds() override;
+ };
+diff --git a/src/i3c-pid-dev/meson.build b/src/i3c-pid-dev/meson.build
+index fce4136..fe3e6d3 100644
+--- a/src/i3c-pid-dev/meson.build
++++ b/src/i3c-pid-dev/meson.build
+@@ -3,8 +3,9 @@ src_inc = include_directories('..')
+ executable(
+     'i3cpiddevsensor',
+     'I3cPidMain.cpp',
++    'I3cPidReader.cpp',
+     'I3cPidSensor.cpp',
+-    dependencies: [default_deps, thresholds_dep, utils_dep],
++    dependencies: [default_deps, thresholds_dep, utils_dep, threads],
+     include_directories: src_inc,
+     install: true,
+ )
+diff --git a/src/meson.build b/src/meson.build
+index 0c9630f..2881307 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -117,6 +117,10 @@ if get_option('hwmon-temp').allowed()
+     subdir('hwmon-temp')
+ endif
+ 
++if get_option('i3c-pid-dev').allowed()
++    subdir('i3c-pid-dev')
++endif
++
+ if get_option('intrusion').allowed()
+     subdir('intrusion')
+ endif
+-- 
+2.43.0
+

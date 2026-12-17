@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Tue, 29 Sep 2026 23:55:00 -0400
+Subject: [PATCH] schemas: allow thresholds on ExternalSensor
+
+ExternalSensor already parses threshold configuration through the common
+dbus-sensors threshold parser. Describe that supported property in the
+Entity Manager schema so configurations using it pass validation.
+
+Upstream-Status: Pending
+
+Signed-off-by: Allen Lin <mingchih.lin@mitaccomputing.com>
+---
+ schemas/legacy.json | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+index 0000000..1111111 100644
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -464,6 +464,9 @@
+                 "MinValue": {
+                     "$ref": "#/$defs/Types/MinValue"
+                 },
++                "Thresholds": {
++                    "$ref": "#/$defs/Types/Thresholds"
++                },
+                 "EntityId": {
+                     "$ref": "#/$defs/Types/EntityId"
+                 },
+-- 
+2.43.0

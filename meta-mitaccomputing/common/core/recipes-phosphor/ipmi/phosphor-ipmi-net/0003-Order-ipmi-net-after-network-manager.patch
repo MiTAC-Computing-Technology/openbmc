@@ -1,0 +1,33 @@
+From 270c2bcaa802e3cc509e8f4e413f56ea5e086384 Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Wed, 14 Oct 2026 10:00:55 -0400
+Subject: [PATCH] Order ipmi-net after network manager
+
+netipmid decides once at startup whether to bind to the VLAN interface of
+its channel, by looking up the VLAN object of phosphor-networkd. If it
+starts before phosphor-networkd has published its objects, the lookup finds
+no VLAN and netipmid binds to the parent interface, so IPMI over LAN on a
+configured VLAN is unreachable after boot.
+
+Start phosphor-ipmi-net after xyz.openbmc_project.Network.service.
+
+Upstream-Status: Pending
+---
+ phosphor-ipmi-net@.service | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/phosphor-ipmi-net@.service b/phosphor-ipmi-net@.service
+index 52b6296..d9f19f5 100644
+--- a/phosphor-ipmi-net@.service
++++ b/phosphor-ipmi-net@.service
+@@ -1,6 +1,8 @@
+ [Unit]
+ Description=Network IPMI daemon
+ After=phosphor-ipmi-host.service
++Wants=xyz.openbmc_project.Network.service
++After=xyz.openbmc_project.Network.service
+ Requires=sys-subsystem-net-devices-%i.device
+ After=sys-subsystem-net-devices-%i.device
+ ConditionPathExists=/sys/class/net/%i
+-- 
+2.34.1

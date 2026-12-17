@@ -1,0 +1,115 @@
+From 6221cc63dea36c0e05e068f317568b6d556e16ec Mon Sep 17 00:00:00 2001
+From: "daniel.wc.tsai" <daniel.wc.tsai@mitaccomputing.com>
+Date: Thu, 10 Dec 2026 02:54:12 -0500
+Subject: [PATCH] Persist MAC overrides in networkd configuration
+
+The Ethernet MAC setter writes the requested address to the networkd
+configuration and to the U-Boot environment. It derives the U-Boot
+variable from the Linux interface name, but the interface number can
+differ from the U-Boot Ethernet index on some boards.
+
+Store an explicitly requested MAC address in the interface's .network
+file and remove the setter's U-Boot environment write. Setting the
+address the interface already has does not create an override.
+Preserve an existing MAC override when writing other network settings
+so that unrelated changes do not persist the interface's current MAC
+address. A factory reset removes the .network file, so the interface
+returns to the FRU-provided address held in the U-Boot environment.
+
+Upstream-Status: Pending
+---
+ src/ethernet_interface.cpp | 38 ++++++++++++++++++--------------------
+ src/ethernet_interface.hpp |  2 +-
+ 2 files changed, 17 insertions(+), 21 deletions(-)
+
+diff --git a/src/ethernet_interface.cpp b/src/ethernet_interface.cpp
+index cd30992..18f10b0 100644
+--- a/src/ethernet_interface.cpp
++++ b/src/ethernet_interface.cpp
+@@ -779,17 +779,28 @@ static void writeUpdatedTime(const Manager& manager,
+     }
+ }
+ 
+-void EthernetInterface::writeConfigurationFile()
++void EthernetInterface::writeConfigurationFile(
++    [[maybe_unused]] std::string_view macOverride)
+ {
++    auto path =
++        config::pathForIntfConf(manager.get().getConfDir(), interfaceName());
+     config::Parser config;
+     config.map["Match"].emplace_back()["Name"].emplace_back(interfaceName());
+     {
+         auto& link = config.map["Link"].emplace_back();
+ #ifdef PERSIST_MAC
+-        auto mac = MacAddressIntf::macAddress();
+-        if (!mac.empty())
++        const config::Parser previous(path);
++        if (macOverride.empty())
+         {
+-            link["MACAddress"].emplace_back(mac);
++            if (const auto* mac =
++                    previous.map.getLastValueString("Link", "MACAddress"))
++            {
++                macOverride = *mac;
++            }
++        }
++        if (!macOverride.empty())
++        {
++            link["MACAddress"].emplace_back(macOverride);
+         }
+ #endif
+         if (!EthernetInterfaceIntf::nicEnabled())
+@@ -907,8 +918,6 @@ void EthernetInterface::writeConfigurationFile()
+         }
+     }
+ 
+-    auto path =
+-        config::pathForIntfConf(manager.get().getConfDir(), interfaceName());
+     config.writeFile(path);
+     lg2::info("Wrote networkd file: {CFG_FILE}", "CFG_FILE", path);
+     writeUpdatedTime(manager, path);
+@@ -960,7 +969,7 @@ std::string EthernetInterface::macAddress([[maybe_unused]] std::string value)
+         }
+         MacAddressIntf::macAddress(validMAC);
+ 
+-        writeConfigurationFile();
++        writeConfigurationFile(validMAC);
+         manager.get().addReloadPreHook([interface, manager = manager]() {
+             // The MAC and LLADDRs will only update if the NIC is already down
+             system::setNICUp(interface, false);
+@@ -970,19 +979,6 @@ std::string EthernetInterface::macAddress([[maybe_unused]] std::string value)
+         });
+         manager.get().reloadConfigs();
+     }
+-
+-    std::error_code ec;
+-    const auto fw_setenv = std::filesystem::path("/sbin/fw_setenv");
+-    if (std::filesystem::exists(fw_setenv, ec))
+-    {
+-        // Ensure that the valid address is stored in the u-boot-env
+-        auto envVar = interfaceToUbootEthAddr(interface);
+-        if (envVar)
+-        {
+-            execute(fw_setenv.native(), "fw_setenv", envVar->c_str(),
+-                    validMAC.c_str());
+-        }
+-    }
+ 
+     return value;
+ #else
+diff --git a/src/ethernet_interface.hpp b/src/ethernet_interface.hpp
+index 858779b..f4e71c3 100644
+--- a/src/ethernet_interface.hpp
++++ b/src/ethernet_interface.hpp
+@@ -207,7 +207,7 @@ class EthernetInterface : public Ifaces
+ 
+     /** @brief write the network conf file with the in-memory objects.
+      */
+-    void writeConfigurationFile();
++    void writeConfigurationFile(std::string_view macOverride = {});
+ 
+     /** @brief delete all dbus objects.
+      */
+-- 
+2.34.1
+

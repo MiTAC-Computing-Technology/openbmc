@@ -1,0 +1,532 @@
+From e8a4686a6f1a644e11e9f168e25e2cd9291fbb2f Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Mon, 12 Oct 2026 22:51:12 -0400
+Subject: [PATCH] power-control: Gate power restore on platform readiness
+
+Some platforms require auxiliary hardware to finish initialization before
+the host can safely power on. A fixed PowerRestoreDelay cannot reliably
+represent this dependency and may result in a power-good timeout.
+
+Add an optional PowerOnReady configuration that describes a D-Bus
+property used as the platform readiness condition. For power restore
+policies that request host power-on, monitor PropertiesChanged and read
+the current property value before issuing the power-on request.
+
+Retry while the configured D-Bus object is unavailable, require the
+ready value to remain stable for the configured interval, and leave the
+host off if the readiness timeout expires. Policies that do not request
+power-on are not blocked.
+
+Platforms without PowerOnReady configuration retain the existing power
+restore behavior.
+
+Tested:
+- Verified AlwaysOn kept the host off while the readiness sensor was 0.
+- Verified GPIO transitions were rejected until the sensor remained
+  asserted for the configured stability interval.
+- Verified the host powered on after the readiness sensor became stable.
+- Verified power supply and SIO power-good signals asserted successfully.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/power_control.cpp | 310 +++++++++++++++++++++++++++++++++++++++++-
+ src/power_control.hpp |  59 +++++++-
+ 2 files changed, 359 insertions(+), 10 deletions(-)
+
+diff --git a/src/power_control.cpp b/src/power_control.cpp
+index d928f54..13d2cf6 100644
+--- a/src/power_control.cpp
++++ b/src/power_control.cpp
+@@ -28,11 +28,14 @@
+ #include <phosphor-logging/lg2.hpp>
+ #include <sdbusplus/asio/object_server.hpp>
+ 
++#include <algorithm>
++#include <array>
+ #include <filesystem>
+ #include <fstream>
+ #include <optional>
+ #include <regex>
+ #include <string_view>
++#include <vector>
+ 
+ namespace power_control
+ {
+@@ -1083,6 +1086,69 @@ static int powerRestoreConfigHandler(sd_bus_message* m, void* context,
+     return 1;
+ }
+ 
++bool PowerRestoreController::configure(const nlohmann::json& config)
++{
++    auto item = config.find("PowerOnReady");
++    if (item == config.end())
++    {
++        return true;
++    }
++    if (!item->is_object())
++    {
++        lg2::error("PowerOnReady must be a JSON object");
++        return false;
++    }
++
++    static constexpr std::array<const char*, 4> requiredFields = {
++        "DbusName", "Path", "Interface", "Property"};
++    for (const char* field : requiredFields)
++    {
++        if (!item->contains(field) || !(*item)[field].is_string() ||
++            (*item)[field].get_ref<const std::string&>().empty())
++        {
++            lg2::error("PowerOnReady field {FIELD} must be a non-empty string",
++                       "FIELD", field);
++            return false;
++        }
++    }
++
++    try
++    {
++        PowerOnReadyConfig readyConfig;
++        readyConfig.dbusName = (*item)["DbusName"];
++        readyConfig.path = (*item)["Path"];
++        readyConfig.interface = (*item)["Interface"];
++        readyConfig.property = (*item)["Property"];
++        readyConfig.readyValue = item->value("ReadyValue", 1.0);
++        readyConfig.stableTimeMs = item->value("StableTimeMs", 1000ULL);
++        readyConfig.timeoutMs = item->value("TimeoutMs", 300000ULL);
++        readyConfig.retryMs = item->value("RetryMs", 1000ULL);
++
++        if (readyConfig.timeoutMs == 0 || readyConfig.retryMs == 0)
++        {
++            lg2::error(
++                "PowerOnReady TimeoutMs and RetryMs must be greater than zero");
++            return false;
++        }
++        powerOnReadyConfig = std::move(readyConfig);
++    }
++    catch (const nlohmann::json::exception& e)
++    {
++        lg2::error("Invalid PowerOnReady configuration: {ERROR}", "ERROR",
++                   e.what());
++        return false;
++    }
++
++    lg2::info(
++        "PowerOnReady enabled: monitoring {PATH} {INTERFACE}.{PROPERTY}; ready value {VALUE}, stable {STABLE_MS} ms, timeout {TIMEOUT_MS} ms",
++        "PATH", powerOnReadyConfig->path, "INTERFACE",
++        powerOnReadyConfig->interface, "PROPERTY", powerOnReadyConfig->property,
++        "VALUE", powerOnReadyConfig->readyValue, "STABLE_MS",
++        powerOnReadyConfig->stableTimeMs, "TIMEOUT_MS",
++        powerOnReadyConfig->timeoutMs);
++    return true;
++}
++
+ void PowerRestoreController::run()
+ {
+     std::string powerRestorePolicyObject =
+@@ -1193,9 +1259,9 @@ void PowerRestoreController::invokeIfReady()
+     }
+ #endif
+ 
+-    matches.clear();
+     if (!timerFired)
+     {
++        matches.clear();
+         // Calculate the delay from now to meet the requested delay
+         // Subtract the approximate uboot time
+         static constexpr const int ubootSeconds = 20;
+@@ -1229,16 +1295,230 @@ void PowerRestoreController::invokeIfReady()
+                 else
+                 {
+                     lg2::info("Power Restore delay timer expired");
++                    delayReady = true;
++                    invokeIfReady();
+                 }
+-                invoke();
+             });
+             timerFired = true;
++            return;
+         }
+         else
+         {
+-            invoke();
++            timerFired = true;
++            delayReady = true;
++        }
++    }
++
++    if (!delayReady)
++    {
++        return;
++    }
++
++    if (powerOnReadyConfig && policyRequestsPowerOn())
++    {
++        if (!powerOnReadyWaitStarted)
++        {
++            startPowerOnReadyWait();
++        }
++        if (!powerOnReadySatisfied || powerOnReadyTimedOut)
++        {
++            return;
++        }
++    }
++
++    invoke();
++}
++
++bool PowerRestoreController::policyRequestsPowerOn()
++{
++    if (powerRestorePolicy ==
++        "xyz.openbmc_project.Control.Power.RestorePolicy.Policy.AlwaysOn")
++    {
++        return true;
++    }
++    if (powerRestorePolicy ==
++        "xyz.openbmc_project.Control.Power.RestorePolicy.Policy.Restore")
++    {
++        return wasPowerDropped();
++    }
++    return false;
++}
++
++void PowerRestoreController::startPowerOnReadyWait()
++{
++    powerOnReadyWaitStarted = true;
++    const auto& config = *powerOnReadyConfig;
++
++    lg2::info(
++        "Power Restore waiting for platform power-ready sensor {PATH} {INTERFACE}.{PROPERTY} to become {VALUE}",
++        "PATH", config.path, "INTERFACE", config.interface, "PROPERTY",
++        config.property, "VALUE", config.readyValue);
++
++    powerOnReadyMatches.emplace_back(
++        *conn, match_rules::propertiesChanged(config.path, config.interface),
++        [this](sdbusplus::message_t& message) {
++            std::string interface;
++            boost::container::flat_map<std::string, std::variant<double>>
++                changedProperties;
++            std::vector<std::string> invalidatedProperties;
++            try
++            {
++                message.read(interface, changedProperties,
++                             invalidatedProperties);
++            }
++            catch (const std::exception& e)
++            {
++                lg2::error(
++                    "Unable to read platform power-ready PropertiesChanged signal: {ERROR}",
++                    "ERROR", e.what());
++                return;
++            }
++
++            auto value = changedProperties.find(powerOnReadyConfig->property);
++            if (value != changedProperties.end())
++            {
++                updatePowerOnReady(std::get<double>(value->second));
++                return;
++            }
++            if (std::find(invalidatedProperties.begin(),
++                          invalidatedProperties.end(),
++                          powerOnReadyConfig->property) !=
++                invalidatedProperties.end())
++            {
++                lg2::warning(
++                    "Platform power-ready property was invalidated; reading it again");
++                readPowerOnReadyProperty();
++            }
++        });
++
++    powerOnReadyTimeoutTimer.expires_after(
++        std::chrono::milliseconds(config.timeoutMs));
++    powerOnReadyTimeoutTimer.async_wait([this](const boost::system::error_code
++                                                   ec) {
++        if (ec == boost::asio::error::operation_aborted)
++        {
++            return;
+         }
++        if (ec)
++        {
++            lg2::error("Platform power-ready timeout timer failed: {ERROR}",
++                       "ERROR", ec.message());
++            return;
++        }
++        powerOnReadyTimedOut = true;
++        powerOnReadyRetryTimer.cancel();
++        powerOnReadyStableTimer.cancel();
++        lg2::error(
++            "Timed out after {TIMEOUT_MS} ms waiting for platform power-ready sensor; Power Restore will leave the Host off",
++            "TIMEOUT_MS", powerOnReadyConfig->timeoutMs);
++    });
++
++    readPowerOnReadyProperty();
++}
++
++void PowerRestoreController::readPowerOnReadyProperty()
++{
++    if (powerOnReadySatisfied || powerOnReadyTimedOut)
++    {
++        return;
+     }
++    const auto& config = *powerOnReadyConfig;
++    conn->async_method_call(
++        [this](boost::system::error_code ec,
++               const std::variant<double>& response) {
++            if (!ec)
++            {
++                powerOnReadyUnavailableLogged = false;
++                updatePowerOnReady(std::get<double>(response));
++                return;
++            }
++
++            if (!powerOnReadyUnavailableLogged)
++            {
++                lg2::info(
++                    "Platform power-ready sensor is not available yet; waiting for DigitalSensor service: {ERROR}",
++                    "ERROR", ec.message());
++                powerOnReadyUnavailableLogged = true;
++            }
++            powerOnReadyRetryTimer.expires_after(
++                std::chrono::milliseconds(powerOnReadyConfig->retryMs));
++            powerOnReadyRetryTimer.async_wait(
++                [this](const boost::system::error_code timerEc) {
++                    if (timerEc == boost::asio::error::operation_aborted)
++                    {
++                        return;
++                    }
++                    if (timerEc)
++                    {
++                        lg2::error(
++                            "Platform power-ready retry timer failed: {ERROR}",
++                            "ERROR", timerEc.message());
++                        return;
++                    }
++                    readPowerOnReadyProperty();
++                });
++        },
++        config.dbusName, config.path, "org.freedesktop.DBus.Properties", "Get",
++        config.interface, config.property);
++}
++
++void PowerRestoreController::updatePowerOnReady(double value)
++{
++    if (powerOnReadySatisfied || powerOnReadyTimedOut)
++    {
++        return;
++    }
++
++    const bool ready = value == powerOnReadyConfig->readyValue;
++    if (!lastPowerOnReadyState || *lastPowerOnReadyState != ready)
++    {
++        lg2::info(
++            "Platform power-ready sensor value changed to {VALUE}; ready={READY}",
++            "VALUE", value, "READY", ready);
++        lastPowerOnReadyState = ready;
++    }
++
++    if (!ready)
++    {
++        powerOnReadyStableTimer.cancel();
++        return;
++    }
++
++    powerOnReadyRetryTimer.cancel();
++    if (powerOnReadyConfig->stableTimeMs == 0)
++    {
++        powerOnReadySatisfied = true;
++        powerOnReadyTimeoutTimer.cancel();
++        lg2::info(
++            "Platform power-ready sensor is ready; continuing Power Restore");
++        invokeIfReady();
++        return;
++    }
++
++    lg2::info(
++        "Platform power-ready sensor asserted; starting {STABLE_MS} ms stability timer",
++        "STABLE_MS", powerOnReadyConfig->stableTimeMs);
++    powerOnReadyStableTimer.expires_after(
++        std::chrono::milliseconds(powerOnReadyConfig->stableTimeMs));
++    powerOnReadyStableTimer.async_wait([this](
++                                           const boost::system::error_code ec) {
++        if (ec == boost::asio::error::operation_aborted)
++        {
++            return;
++        }
++        if (ec)
++        {
++            lg2::error("Platform power-ready stability timer failed: {ERROR}",
++                       "ERROR", ec.message());
++            return;
++        }
++        powerOnReadySatisfied = true;
++        powerOnReadyTimeoutTimer.cancel();
++        lg2::info(
++            "Platform power-ready sensor remained asserted for {STABLE_MS} ms; continuing Power Restore",
++            "STABLE_MS", powerOnReadyConfig->stableTimeMs);
++        invokeIfReady();
++    });
+ }
+ 
+ void PowerRestoreController::invoke()
+@@ -1255,6 +1535,11 @@ void PowerRestoreController::invoke()
+     if (powerRestorePolicy ==
+         "xyz.openbmc_project.Control.Power.RestorePolicy.Policy.AlwaysOn")
+     {
++        if (powerOnReadyConfig)
++        {
++            lg2::info(
++                "Platform power-ready condition satisfied; sending Power Restore Host power-on request");
++        }
+         sendPowerControlEvent(Event::powerOnRequest);
+         setRestartCauseProperty(getRestartCause(RestartCause::powerPolicyOn));
+     }
+@@ -1264,6 +1549,11 @@ void PowerRestoreController::invoke()
+         if (wasPowerDropped())
+         {
+             lg2::info("Power was dropped, restoring Host On state");
++            if (powerOnReadyConfig)
++            {
++                lg2::info(
++                    "Platform power-ready condition satisfied; sending Power Restore Host power-on request");
++            }
+             sendPowerControlEvent(Event::powerOnRequest);
+             setRestartCauseProperty(
+                 getRestartCause(RestartCause::powerPolicyRestore));
+@@ -1806,8 +2096,9 @@ static void currentHostStateMonitor()
+                                 "OpenBMC.0.1.DCPowerOff", NULL);
+             }
+ 
+-            lg2::info("enablePassThrough called in currentHostStateMonitor, current PowerState: {STATE}",
+-                      "STATE", getPowerStateName(powerState));
++            lg2::info(
++                "enablePassThrough called in currentHostStateMonitor, current PowerState: {STATE}",
++                "STATE", getPowerStateName(powerState));
+             if (powerState != PowerState::cycleOff &&
+                 powerState != PowerState::transitionToOff &&
+                 powerState != PowerState::transitionToCycleOff &&
+@@ -2248,8 +2539,7 @@ static void powerButtonHandler(bool state)
+     }
+     else if (powerState == PowerState::off)
+     {
+-        lg2::info(
+-            "Power button released in Off state; restoring pass-through");
++        lg2::info("Power button released in Off state; restoring pass-through");
+         restorePassThroughIfPowerButtonReleased();
+     }
+ #if USE_BUTTON_PASSTHROUGH
+@@ -2542,6 +2832,12 @@ static int loadConfigValues()
+     auto gpios = jsonData["gpio_configs"];
+     auto timers = jsonData["timing_configs"];
+ 
++    if (!powerRestore.configure(jsonData))
++    {
++        lg2::error("Failed to configure PowerOnReady; aborting startup");
++        return -1;
++    }
++
+     ConfigData* tempGpioData;
+ 
+     for (nlohmann::json& gpioConfig : gpios)
+diff --git a/src/power_control.hpp b/src/power_control.hpp
+index eeac512..aed3f7b 100644
+--- a/src/power_control.hpp
++++ b/src/power_control.hpp
+@@ -15,13 +15,17 @@
+ 
+ #include <filesystem>
+ #include <list>
++#include <optional>
++#include <string>
+ #include <string_view>
+ 
+ namespace power_control
+ {
+-using BootProgress = sdbusplus::client::xyz::openbmc_project::state::boot::Progress<>;
++using BootProgress =
++    sdbusplus::client::xyz::openbmc_project::state::boot::Progress<>;
+ using BootProgressStages = BootProgress::ProgressStages;
+-using OperatingSystemStatus = sdbusplus::client::xyz::openbmc_project::state::operating_system::Status<>;
++using OperatingSystemStatus =
++    sdbusplus::client::xyz::openbmc_project::state::operating_system::Status<>;
+ using OperatingSystemOSStatus = OperatingSystemStatus::OSStatus;
+ 
+ /**
+@@ -46,7 +50,8 @@ class PowerRestoreController
+   public:
+     PowerRestoreController(boost::asio::io_context& io) :
+         policyInvoked(false), powerRestoreDelay(-1), powerRestoreTimer(io),
+-        timerFired(false)
++        timerFired(false), delayReady(false), powerOnReadyRetryTimer(io),
++        powerOnReadyStableTimer(io), powerOnReadyTimeoutTimer(io)
+     {}
+     /**
+      * @brief Power Restore entry point.
+@@ -54,6 +59,15 @@ class PowerRestoreController
+      * Call this to start Power Restore algorithm.
+      */
+     void run();
++    /**
++     * @brief Load the optional platform power-ready condition.
++     *
++     * Platforms which do not provide PowerOnReady retain the existing power
++     * restore behavior.
++     * @param config - complete x86-power-control JSON configuration
++     * @return true when the configuration is valid
++     */
++    bool configure(const nlohmann::json& config);
+     /**
+      * @brief Initialize configuration parameters.
+      *
+@@ -70,6 +84,29 @@ class PowerRestoreController
+     std::list<sdbusplus::bus::match_t> matches;
+     boost::asio::steady_timer powerRestoreTimer;
+     bool timerFired;
++    bool delayReady;
++
++    struct PowerOnReadyConfig
++    {
++        std::string dbusName;
++        std::string path;
++        std::string interface;
++        std::string property;
++        double readyValue = 1.0;
++        uint64_t stableTimeMs = 1000;
++        uint64_t timeoutMs = 300000;
++        uint64_t retryMs = 1000;
++    };
++    std::optional<PowerOnReadyConfig> powerOnReadyConfig;
++    std::list<sdbusplus::bus::match_t> powerOnReadyMatches;
++    boost::asio::steady_timer powerOnReadyRetryTimer;
++    boost::asio::steady_timer powerOnReadyStableTimer;
++    boost::asio::steady_timer powerOnReadyTimeoutTimer;
++    bool powerOnReadyWaitStarted = false;
++    bool powerOnReadySatisfied = false;
++    bool powerOnReadyTimedOut = false;
++    bool powerOnReadyUnavailableLogged = false;
++    std::optional<bool> lastPowerOnReadyState;
+ #ifdef USE_ACBOOT
+     std::string acBoot;
+ #endif // USE_ACBOOT
+@@ -81,6 +118,22 @@ class PowerRestoreController
+      * parameters are set this will run invoke() function.
+      */
+     void invokeIfReady();
++    /**
++     * @brief Return true when this policy will request host power-on.
++     */
++    bool policyRequestsPowerOn();
++    /**
++     * @brief Start monitoring the configured platform power-ready property.
++     */
++    void startPowerOnReadyWait();
++    /**
++     * @brief Read the configured platform power-ready property.
++     */
++    void readPowerOnReadyProperty();
++    /**
++     * @brief Process a new platform power-ready property value.
++     */
++    void updatePowerOnReady(double value);
+     /**
+      * @brief Actually perform power restore actions.
+      *
+-- 
+2.34.1

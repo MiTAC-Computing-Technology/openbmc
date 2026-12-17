@@ -1,0 +1,14 @@
+[Unit]
+Description=ASPEED transfer BIOS post code to LED value
+Wants=mapper-wait@-xyz-openbmc_project-state-boot-raw0.service
+After=mapper-wait@-xyz-openbmc_project-state-boot-raw0.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/set-post-code-led -c /usr/share/set-post-code-led/config.json
+SyslogIdentifier=set-post-code-led
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

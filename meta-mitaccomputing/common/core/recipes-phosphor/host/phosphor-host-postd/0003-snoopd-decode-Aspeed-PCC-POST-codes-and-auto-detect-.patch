@@ -1,0 +1,1092 @@
+From 368e865e54a499ea4ac03e6578244ffea2baa35f Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Mon, 23 Nov 2026 06:50:21 +0000
+Subject: [PATCH 1/1] snoopd: decode Aspeed PCC POST codes and auto-detect the
+ device type
+
+The Aspeed PCC device (/dev/aspeed-lpc-pccN) does not deliver plain
+POST code bytes like the LPC snoop device. Each record is 2 bytes,
+[data][0x40 | offset], where offset 0..3 is the I/O port 0x80..0x83.
+The previous aspeedPCC() handling read a fixed number of records per
+code (codeSize / 2), so "-b 4" only assembled ports 0x80/0x81 and
+dropped the upper half of 32-bit AMD codes. PCC mode was also only
+enabled when the path started with "/dev/aspeed-lpc-pcc".
+
+Replace it with a PostCodeDecoder (lpcsnoop/postcode_decoder.hpp):
+
+- Snoop mode: every byte read is one POST code.
+- PCC mode: a code starts at offset 0 and continues with contiguous
+  offsets. It is emitted when offset 3 arrives (32-bit), when the next
+  offset 0 arrives (8/16-bit), or after an idle timeout. A record with
+  a bad address or a broken sequence drops the partial code, and the
+  decoder resyncs on the next offset 0. Records split across read()
+  calls are handled. This supports variable-length codes on the same
+  port (e.g. PSP 8-bit, EDK2 16-bit, AGESA 32-bit).
+
+Device type detection (-m/--mode, default auto): the driver bound to
+the device is read from /sys/dev/char/<maj>:<min>/device/driver, so
+symlinks and renamed nodes work. The device file name is the
+fallback. "snoop" or "pcc" can be forced.
+
+Other changes:
+
+- -b/--bytes now means "pad each POST code with 0x00 on its most
+  significant side up to N bytes". Codes longer than N are never
+  truncated. In snoop mode this changes the old behavior, where N
+  consecutive bytes were merged into one code.
+- -o/--byte-order lsb|msb (default lsb): byte order of the D-Bus
+  "ay" value. lsb puts port 0x80 in ay[0], which is what
+  bmcweb/post-code-manager on our platform expects. With the old
+  MSB-first order, Redfish showed 0x92CF0050 instead of 0x5000CF92.
+- -t/--flush-timeout=<ms> (default 20): PCC idle time after which a
+  pending 8/16-bit code is emitted.
+- -D/--pcc-debug: print the last 8 raw bytes and the reason (bad
+  address / out of sequence / incomplete) whenever the PCC stream is
+  not "XX 40 XX 41 XX 42 XX 43". Only the first record of a resync is
+  reported.
+- Read up to 256 bytes per read() and apply the rate limit per decoded
+  code. errno is saved before the flush timer is re-armed.
+- Add test/postcode_decoder_test.cpp. It covers snoop padding, both
+  byte orders, mixed lengths, flush, records split across reads,
+  resync, bad addresses and anomaly reporting.
+
+Tested:
+- Built with Yocto (aarch64, -Werror).
+- /dev/aspeed-lpc-pcc0 auto-detected as PCC.
+- busctl get-property ... State.Boot.Raw Value and the Redfish
+  PostCodes entries show the same 32-bit codes as the BIOS.
+- Verified on M2810Z6.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ lpcsnoop/postcode_decoder.hpp  | 283 +++++++++++++++++++++++++++
+ main.cpp                       | 337 ++++++++++++++++++++++++---------
+ test/meson.build               |   2 +-
+ test/postcode_decoder_test.cpp | 235 +++++++++++++++++++++++
+ 4 files changed, 766 insertions(+), 91 deletions(-)
+ create mode 100644 lpcsnoop/postcode_decoder.hpp
+ create mode 100644 test/postcode_decoder_test.cpp
+
+diff --git a/lpcsnoop/postcode_decoder.hpp b/lpcsnoop/postcode_decoder.hpp
+new file mode 100644
+index 0000000..0f1c814
+--- /dev/null
++++ b/lpcsnoop/postcode_decoder.hpp
+@@ -0,0 +1,283 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <span>
++#include <utility>
++#include <vector>
++
++/*
++ * Decodes the raw byte stream read from a POST code device into POST codes.
++ *
++ * Snoop mode (/dev/aspeed-lpc-snoopN):
++ *   Every byte read from the device is one POST code.
++ *
++ * PCC mode (/dev/aspeed-lpc-pccN):
++ *   Every record is 2 bytes: [data][0x40 | offset], offset 0..3 is the I/O
++ *   port offset from the base port (0x80..0x83). The host writes a 1/2/4
++ *   byte POST code with outb/outw/outl, which the LPC/eSPI bus splits into
++ *   byte cycles at ascending offsets:
++ *       outb -> 0          (e.g. PSP,   8-bit)
++ *       outw -> 0 1        (e.g. EDK2, 16-bit)
++ *       outl -> 0 1 2 3    (e.g. AGESA, 32-bit)
++ *   The hardware does not record the cycle size, so the length is inferred:
++ *     - a code starts at offset 0 and must continue with contiguous offsets;
++ *     - it ends when offset 3 arrives, when the next offset 0 arrives, or
++ *       when flush() is called (idle timeout, driven by the caller);
++ *     - a record that breaks the sequence drops the partial code and the
++ *       decoder waits for the next offset 0.
++ *
++ * Output format (both modes):
++ *   The code is padded with 0x00 on its most significant side up to padTo
++ *   bytes. A code longer than padTo is never truncated.
++ *   ByteOrder::LSB stores the least significant byte (port 0x80) first,
++ *   which is what a consumer that reads ay[0] as the lowest byte expects:
++ *     padTo = 4:  outb 0x12        -> 12 00 00 00
++ *                 outw 0x1234      -> 34 12 00 00
++ *                 outl 0xE5248A43  -> 43 8a 24 e5
++ *   ByteOrder::MSB stores the most significant byte (port 0x83) first:
++ *     padTo = 4:  outb 0x12        -> 00 00 00 12
++ *                 outw 0x1234      -> 00 00 12 34
++ *                 outl 0xE5248A43  -> e5 24 8a 43
++ */
++class PostCodeDecoder
++{
++  public:
++    enum class Mode
++    {
++        Snoop,
++        PCC,
++    };
++
++    enum class ByteOrder
++    {
++        LSB, /* ay[0] is the least significant byte (port 0x80) */
++        MSB, /* ay[0] is the most significant byte */
++    };
++
++    using Code = std::vector<uint8_t>;
++
++    static constexpr uint8_t pccAddrMask = 0xFC;
++    static constexpr uint8_t pccAddrBase = 0x40;
++    static constexpr uint8_t pccOffsetMask = 0x03;
++    static constexpr size_t pccMaxBytes = 4;
++
++    /* Why a PCC record sequence was not "XX 40 XX 41 XX 42 XX 43". */
++    enum class Anomaly
++    {
++        BadAddress,    /* second byte of a record is not 0x40..0x43 */
++        OutOfSequence, /* offset skipped/repeated, or no offset 0 seen */
++        Incomplete,    /* code ended (next 0x40 or timeout) before 0x43 */
++    };
++
++    /*
++     * Called on each anomaly with the last (up to) 8 raw bytes received,
++     * oldest first; the record that triggered it is the last one, except
++     * for an Incomplete code ended by timeout. While resyncing after
++     * BadAddress/OutOfSequence, follow-up records are not reported again
++     * until the next 0x40.
++     */
++    using AnomalyHandler =
++        std::function<void(Anomaly, std::span<const uint8_t>)>;
++
++    static constexpr size_t rawWindowSize = 2 * pccMaxBytes;
++
++    PostCodeDecoder(Mode mode, size_t padTo, ByteOrder order) :
++        mode(mode), padTo(padTo), order(order)
++    {}
++
++    Mode getMode() const
++    {
++        return mode;
++    }
++
++    void setAnomalyHandler(AnomalyHandler handler)
++    {
++        onAnomaly = std::move(handler);
++    }
++
++    static const char* anomalyName(Anomaly a)
++    {
++        switch (a)
++        {
++            case Anomaly::BadAddress:
++                return "bad address";
++            case Anomaly::OutOfSequence:
++                return "out of sequence";
++            case Anomaly::Incomplete:
++                return "incomplete";
++        }
++        return "unknown";
++    }
++
++    /* Feed raw bytes read from the device; complete codes are appended. */
++    void feed(std::span<const uint8_t> data, std::vector<Code>& out)
++    {
++        if (mode == Mode::Snoop)
++        {
++            for (uint8_t b : data)
++            {
++                out.emplace_back(makeCode(&b, 1));
++            }
++            return;
++        }
++
++        for (uint8_t b : data)
++        {
++            if (!haveLowByte)
++            {
++                lowByte = b;
++                haveLowByte = true;
++                continue;
++            }
++            haveLowByte = false;
++            feedRecord(lowByte, b, out);
++        }
++    }
++
++    /* Emit the pending partial code, if any (call on idle timeout). */
++    bool flush(Code& out)
++    {
++        if (mode != Mode::PCC || pendingLen == 0)
++        {
++            return false;
++        }
++        /* pendingLen is never pccMaxBytes here: full codes emit at once. */
++        report(Anomaly::Incomplete);
++        out = makeCode(buf.data(), pendingLen);
++        pendingLen = 0;
++        return true;
++    }
++
++    /* Whether a partial PCC code is waiting for more bytes or a flush. */
++    bool pending() const
++    {
++        return pendingLen != 0;
++    }
++
++    /* Number of PCC records dropped because they broke the sequence. */
++    size_t droppedRecords() const
++    {
++        return dropped;
++    }
++
++  private:
++    void feedRecord(uint8_t data, uint8_t addr, std::vector<Code>& out)
++    {
++        /* Slide the raw window by one record. */
++        for (size_t i = 0; i + 2 < rawWindowSize; i++)
++        {
++            window[i] = window[i + 2];
++        }
++        window[rawWindowSize - 2] = data;
++        window[rawWindowSize - 1] = addr;
++        if (windowLen < rawWindowSize)
++        {
++            windowLen += 2;
++        }
++
++        if ((addr & pccAddrMask) != pccAddrBase)
++        {
++            /* Not a 0x80..0x83 record: treat as corruption and resync. */
++            dropRecord(Anomaly::BadAddress);
++            return;
++        }
++
++        const size_t off = addr & pccOffsetMask;
++
++        if (off == 0)
++        {
++            /* Start of a new code ends the previous one. */
++            if (pendingLen != 0)
++            {
++                report(Anomaly::Incomplete);
++                out.emplace_back(makeCode(buf.data(), pendingLen));
++            }
++            resyncing = false;
++            buf[0] = data;
++            pendingLen = 1;
++        }
++        else if (pendingLen != 0 && off == pendingLen)
++        {
++            buf[off] = data;
++            pendingLen = off + 1;
++        }
++        else
++        {
++            /* Lost a byte (or no start seen yet): drop and wait for 0. */
++            dropRecord(Anomaly::OutOfSequence);
++            return;
++        }
++
++        if (pendingLen == pccMaxBytes)
++        {
++            out.emplace_back(makeCode(buf.data(), pendingLen));
++            pendingLen = 0;
++        }
++    }
++
++    void dropRecord(Anomaly why)
++    {
++        if (!resyncing)
++        {
++            report(why);
++        }
++        resyncing = true;
++        dropped += 1 + pendingLen;
++        pendingLen = 0;
++    }
++
++    void report(Anomaly why) const
++    {
++        if (onAnomaly)
++        {
++            onAnomaly(why, std::span<const uint8_t>(
++                               window.data() + rawWindowSize - windowLen,
++                               windowLen));
++        }
++    }
++
++    /* bytes[0] is the lowest port (least significant byte). */
++    Code makeCode(const uint8_t* bytes, size_t len) const
++    {
++        Code code;
++        code.reserve(len > padTo ? len : padTo);
++        if (order == ByteOrder::LSB)
++        {
++            code.insert(code.end(), bytes, bytes + len);
++            if (len < padTo)
++            {
++                code.resize(padTo, 0x00);
++            }
++        }
++        else
++        {
++            for (size_t i = len; i < padTo; i++)
++            {
++                code.push_back(0x00);
++            }
++            for (size_t i = len; i > 0; i--)
++            {
++                code.push_back(bytes[i - 1]);
++            }
++        }
++        return code;
++    }
++
++    Mode mode;
++    size_t padTo;
++    ByteOrder order;
++
++    std::array<uint8_t, pccMaxBytes> buf{};
++    size_t pendingLen = 0;
++    uint8_t lowByte = 0;
++    bool haveLowByte = false;
++    size_t dropped = 0;
++
++    std::array<uint8_t, rawWindowSize> window{};
++    size_t windowLen = 0;
++    bool resyncing = false;
++    AnomalyHandler onAnomaly;
++};
+diff --git a/main.cpp b/main.cpp
+index 43ef3c1..552aced 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -17,12 +17,15 @@
+ #ifdef ENABLE_IPMI_SNOOP
+ #include "ipmisnoop/ipmisnoop.hpp"
+ #endif
++#include "lpcsnoop/postcode_decoder.hpp"
+ #include "lpcsnoop/snoop.hpp"
+ 
+ #include <endian.h>
+ #include <fcntl.h>
+ #include <getopt.h>
+ #include <sys/epoll.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <systemd/sd-event.h>
+ #include <unistd.h>
+ 
+@@ -37,14 +40,22 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <exception>
++#include <filesystem>
+ #include <functional>
+ #include <iostream>
+ #include <optional>
++#include <string>
+ #include <thread>
+ 
+-static size_t codeSize = 1; /* Size of each POST code in bytes */
++static constexpr auto Monotonic = sdeventplus::ClockId::Monotonic;
++
++/* Minimum size of each POST code in bytes; shorter codes are 0x00 padded. */
++static size_t codeSize = 1;
+ static bool verbose = false;
+-static std::function<bool(std::vector<uint8_t>&, ssize_t)> procPostCode;
++/* Idle time after which a partial (8/16-bit) PCC code is emitted. */
++static std::chrono::milliseconds pccFlushTimeout(20);
++static std::optional<PostCodeDecoder> decoder;
++static std::optional<sdeventplus::source::Time<Monotonic>> pccFlushTimer;
+ 
+ static void usage(const char* name)
+ {
+@@ -56,8 +67,17 @@ static void usage(const char* name)
+             "  -d, --device <DEVICE>  use <DEVICE> file.\n"
+             "  -r, --rate-limit=<N>   Only process N POST codes from the "
+             "device per second.\n"
+-            "  -b, --bytes <SIZE>     set POST code length to <SIZE> bytes. "
+-            "Default is 1\n"
++            "  -b, --bytes <SIZE>     pad each POST code with 0x00 (on the "
++            "most significant side) to <SIZE> bytes (1-8). Default is 1\n"
++            "  -o, --byte-order <ORDER>  lsb|msb: whether the D-Bus byte "
++            "array starts with the least (port 0x80) or most significant "
++            "byte. Default is lsb\n"
++            "  -m, --mode <MODE>      auto|snoop|pcc. Default is auto: "
++            "detect from the device's driver.\n"
++            "  -t, --flush-timeout=<MS>  PCC only: emit a partial (8/16-bit) "
++            "POST code after <MS> ms idle. Default is 20\n"
++            "  -D, --pcc-debug        PCC only: print the last 8 raw bytes "
++            "whenever the stream is not 'XX 40 XX 41 XX 42 XX 43'\n"
+ #endif
+             "  -v, --verbose  Prints verbose information while running\n\n",
+             name);
+@@ -124,71 +144,96 @@ bool rateLimit(PostReporter& reporter, sdeventplus::source::IO& ioSource)
+ }
+ 
+ /*
+- * Split input code into multiple 2 bytes PCC code, If the PCC code prefix
+- * matches the check code, store each PCC code in aspeedPCCBuffer, or clear
+- * aspeedPCCBuffer if the prefix does not match.
++ * Decide whether a POST code device is an Aspeed LPC snoop or PCC device.
+  *
+- * Each PCC code contains one byte of port number (MSB) and another byte of
+- * partial postcode (LSB). To get a complete postcode, the PCC code should
+- * followed the sequence of 0x40AA, 0x41BB, 0x42CC & 0x43DD. When
+- * aspeedPCCBuffer contains enough PCC codes, the postcode will be assigned as
+- * 0xDDCCBBAA.
++ * The bound kernel driver is checked first through
++ * /sys/dev/char/<major>:<minor>/device/driver, so symlinks or renamed nodes
++ * (e.g. udev aliases) still work. The device file name is the fallback.
+  */
+-bool aspeedPCC(std::vector<uint8_t>& code, ssize_t readb)
++static std::optional<PostCodeDecoder::Mode> detectMode(const std::string& path)
+ {
+-    // Size of data coming from the PCC hardware
+-    constexpr size_t pccSize = sizeof(uint16_t);
+-    // Required PCC count of a full postcode, if codeSize is 8 bytes, it means
+-    // it require 4 PCC codes in correct sequence to get a complete postcode.
+-    const size_t fullPostPCCCount = codeSize / pccSize;
+-    // A PCC buffer for storing PCC code in sequence.
+-    static std::vector<uint16_t> aspeedPCCBuffer;
+-    constexpr uint16_t firstPCCPortNumber = 0x4000;
+-    constexpr uint16_t pccPortNumberMask = 0xFF00;
+-    constexpr uint16_t pccPostCodeMask = 0x00FF;
+-    constexpr uint8_t byteShift = 8;
+-
+-    uint16_t* codePtr = reinterpret_cast<uint16_t*>(code.data());
+-
+-    for (size_t i = 0; i < (readb / pccSize); i++)
+-    {
+-        uint16_t checkCode =
+-            firstPCCPortNumber +
+-            ((aspeedPCCBuffer.size() % fullPostPCCCount) << byteShift);
++    namespace fs = std::filesystem;
++    std::error_code ec;
+ 
+-        if (checkCode == (codePtr[i] & pccPortNumberMask))
+-        {
+-            aspeedPCCBuffer.emplace_back(codePtr[i]);
+-        }
+-        else
++    struct stat st{};
++    if (stat(path.c_str(), &st) == 0 && S_ISCHR(st.st_mode))
++    {
++        fs::path drvLink = fs::path("/sys/dev/char") /
++                           (std::to_string(major(st.st_rdev)) + ":" +
++                            std::to_string(minor(st.st_rdev))) /
++                           "device" / "driver";
++        fs::path drv = fs::read_symlink(drvLink, ec);
++        if (!ec)
+         {
+-            aspeedPCCBuffer.clear();
+-
+-            // keep the PCC code if codePtr[i] matches with 0x40XX as first PCC
+-            // code in buffer.
+-            if ((codePtr[i] & pccPortNumberMask) == firstPCCPortNumber)
++            std::string name = drv.filename().string();
++            if (verbose)
++            {
++                fprintf(stderr, "%s is bound to driver '%s'\n", path.c_str(),
++                        name.c_str());
++            }
++            if (name.find("pcc") != std::string::npos)
+             {
+-                aspeedPCCBuffer.emplace_back(codePtr[i]);
++                return PostCodeDecoder::Mode::PCC;
++            }
++            if (name.find("snoop") != std::string::npos)
++            {
++                return PostCodeDecoder::Mode::Snoop;
+             }
+         }
+     }
+ 
+-    if (aspeedPCCBuffer.size() < fullPostPCCCount)
++    fs::path real = fs::canonical(path, ec);
++    std::string name = (ec ? fs::path(path) : real).filename().string();
++    if (name.find("pcc") != std::string::npos)
+     {
+-        // not receive full postcode yet.
+-        return false;
++        return PostCodeDecoder::Mode::PCC;
+     }
++    if (name.find("snoop") != std::string::npos)
++    {
++        return PostCodeDecoder::Mode::Snoop;
++    }
++    return std::nullopt;
++}
+ 
+-    // Remove the prefix bytes and combine the partial postcodes together.
+-    code.clear();
+-    for (size_t i = fullPostPCCCount; i > 0; --i)
++static void publishPostCode(PostReporter* reporter,
++                            std::vector<uint8_t>& code)
++{
++    if (verbose)
+     {
+-        code.push_back(aspeedPCCBuffer[i - 1] & pccPostCodeMask);
++        fprintf(stderr, "Code: 0x");
++        for (const auto& byte : code)
++        {
++            fprintf(stderr, "%02x", byte);
++        }
++        fprintf(stderr, "\n");
+     }
+-    aspeedPCCBuffer.erase(aspeedPCCBuffer.begin(),
+-                          aspeedPCCBuffer.begin() + fullPostPCCCount);
++    // HACK: Always send property changed signal even for the same code
++    // since we are single threaded, external users will never see the
++    // first value.
++    code[0] = ~code[0];
++    reporter->value(std::make_tuple(code, secondary_post_code_t{}), true);
++    code[0] = ~code[0];
++    reporter->value(std::make_tuple(code, secondary_post_code_t{}));
++}
+ 
+-    return true;
++/* (Re)arm or disarm the PCC idle flush timer. */
++static void updateFlushTimer()
++{
++    if (!pccFlushTimer)
++    {
++        return;
++    }
++    if (decoder->pending())
++    {
++        pccFlushTimer->set_time(
++            sdeventplus::Clock<Monotonic>(pccFlushTimer->get_event()).now() +
++            pccFlushTimeout);
++        pccFlushTimer->set_enabled(sdeventplus::source::Enabled::OneShot);
++    }
++    else
++    {
++        pccFlushTimer->set_enabled(sdeventplus::source::Enabled::Off);
++    }
+ }
+ 
+ /*
+@@ -198,45 +243,35 @@ bool aspeedPCC(std::vector<uint8_t>& code, ssize_t readb)
+ void PostCodeEventHandler(PostReporter* reporter, sdeventplus::source::IO& s,
+                           int postFd, uint32_t)
+ {
+-    std::vector<uint8_t> code(codeSize, 0);
++    std::array<uint8_t, 256> buf;
++    std::vector<PostCodeDecoder::Code> codes;
+     ssize_t readb;
+ 
+-    while ((readb = read(postFd, code.data(), codeSize)) > 0)
++    while ((readb = read(postFd, buf.data(), buf.size())) > 0)
+     {
+-        if (procPostCode && procPostCode(code, readb) == false)
+-        {
+-            return;
+-        }
++        codes.clear();
++        decoder->feed(
++            std::span<const uint8_t>(buf.data(), static_cast<size_t>(readb)),
++            codes);
+ 
+-        if (verbose)
++        bool limited = false;
++        for (auto& code : codes)
+         {
+-            fprintf(stderr, "Code: 0x");
+-            for (const auto& byte : code)
+-            {
+-                fprintf(stderr, "%02x", byte);
+-            }
+-            fprintf(stderr, "\n");
++            publishPostCode(reporter, code);
++            limited = rateLimit(*reporter, s) || limited;
+         }
+-        // HACK: Always send property changed signal even for the same code
+-        // since we are single threaded, external users will never see the
+-        // first value.
+-        code[0] = ~code[0];
+-        reporter->value(std::make_tuple(code, secondary_post_code_t{}), true);
+-        code[0] = ~code[0];
+-        reporter->value(std::make_tuple(code, secondary_post_code_t{}));
+-
+-        // read depends on old data being cleared since it doesn't always read
+-        // the full code size
+-        code.resize(codeSize);
+-        std::fill(code.begin(), code.end(), 0);
+-
+-        if (rateLimit(*reporter, s))
++
++        if (limited)
+         {
++            updateFlushTimer();
+             return;
+         }
+     }
+ 
+-    if (readb < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
++    const int readErr = errno;
++    updateFlushTimer();
++
++    if (readb < 0 && (readErr == EAGAIN || readErr == EWOULDBLOCK))
+     {
+         return;
+     }
+@@ -248,7 +283,7 @@ void PostCodeEventHandler(PostReporter* reporter, sdeventplus::source::IO& s,
+     }
+     else
+     {
+-        fprintf(stderr, "Failed to read postcode: %s\n", strerror(errno));
++        fprintf(stderr, "Failed to read postcode: %s\n", strerror(readErr));
+     }
+     s.get_event().exit(1);
+ }
+@@ -265,6 +300,10 @@ int main(int argc, char* argv[])
+     int postFd = -1;
+     unsigned int rateLimit = 0;
+     static std::string node = "0";
++    std::string device;
++    std::string modeArg = "auto";
++    PostCodeDecoder::ByteOrder byteOrder = PostCodeDecoder::ByteOrder::LSB;
++    bool pccDebug = false;
+ 
+     int opt;
+ 
+@@ -279,6 +318,10 @@ int main(int argc, char* argv[])
+         {"node", optional_argument, NULL, 'n'},
+         {"rate-limit", optional_argument, NULL, 'r'},
+         {"bytes",  required_argument, NULL, 'b'},
++        {"mode", required_argument, NULL, 'm'},
++        {"flush-timeout", required_argument, NULL, 't'},
++        {"byte-order", required_argument, NULL, 'o'},
++        {"pcc-debug", no_argument, NULL, 'D'},
+ #endif
+         {"verbose", no_argument, NULL, 'v'},
+         {0, 0, 0, 0}
+@@ -289,7 +332,7 @@ int main(int argc, char* argv[])
+ #ifdef ENABLE_IPMI_SNOOP
+         "h:"
+ #else
+-        "d:n:r:b:"
++        "d:n:r:b:m:t:o:D"
+ #endif
+         "v";
+ 
+@@ -327,18 +370,61 @@ int main(int argc, char* argv[])
+                 break;
+             }
+             case 'd':
+-                if (std::string(optarg).starts_with("/dev/aspeed-lpc-pcc"))
++                device = optarg;
++                break;
++            case 'm':
++                modeArg = optarg;
++                if (modeArg != "auto" && modeArg != "snoop" && modeArg != "pcc")
++                {
++                    fprintf(stderr,
++                            "Invalid mode '%s'. Must be auto, snoop or pcc.\n",
++                            optarg);
++                    return EXIT_FAILURE;
++                }
++                break;
++            case 'D':
++                pccDebug = true;
++                break;
++            case 'o':
++            {
++                std::string order = optarg;
++                if (order == "lsb")
+                 {
+-                    procPostCode = aspeedPCC;
++                    byteOrder = PostCodeDecoder::ByteOrder::LSB;
+                 }
++                else if (order == "msb")
++                {
++                    byteOrder = PostCodeDecoder::ByteOrder::MSB;
++                }
++                else
++                {
++                    fprintf(stderr,
++                            "Invalid byte order '%s'. Must be lsb or msb.\n",
++                            optarg);
++                    return EXIT_FAILURE;
++                }
++                break;
++            }
++            case 't':
++            {
++                int argVal = -1;
++                try
++                {
++                    argVal = std::stoi(optarg);
++                }
++                catch (...)
++                {}
+ 
+-                postFd = open(optarg, O_NONBLOCK);
+-                if (postFd < 0)
++                if (argVal < 1)
+                 {
+-                    fprintf(stderr, "Unable to open: %s\n", optarg);
+-                    return -1;
++                    fprintf(stderr,
++                            "Invalid flush timeout '%s'. Must be >= 1 ms.\n",
++                            optarg);
++                    return EXIT_FAILURE;
+                 }
++                pccFlushTimeout = std::chrono::milliseconds(argVal);
+                 break;
++            }
+             case 'n':
+             {
+                 node = optarg;
+@@ -389,6 +475,58 @@ int main(int argc, char* argv[])
+     return 0;
+ #endif
+ 
++    if (!device.empty())
++    {
++        PostCodeDecoder::Mode mode = PostCodeDecoder::Mode::Snoop;
++        if (modeArg == "pcc")
++        {
++            mode = PostCodeDecoder::Mode::PCC;
++        }
++        else if (modeArg == "auto")
++        {
++            auto detected = detectMode(device);
++            if (detected)
++            {
++                mode = *detected;
++            }
++            else
++            {
++                fprintf(stderr,
++                        "Cannot tell whether %s is a snoop or PCC device, "
++                        "assuming snoop. Use --mode to override.\n",
++                        device.c_str());
++            }
++        }
++
++        fprintf(stderr,
++                "Using %s in %s mode, POST codes padded to %zu bytes, "
++                "%s first\n",
++                device.c_str(),
++                mode == PostCodeDecoder::Mode::PCC ? "PCC" : "snoop", codeSize,
++                byteOrder == PostCodeDecoder::ByteOrder::LSB ? "LSB" : "MSB");
++        decoder.emplace(mode, codeSize, byteOrder);
++
++        if (pccDebug && mode == PostCodeDecoder::Mode::PCC)
++        {
++            decoder->setAnomalyHandler([](PostCodeDecoder::Anomaly why,
++                                          std::span<const uint8_t> raw) {
++                fprintf(stderr, "PCC %s:", PostCodeDecoder::anomalyName(why));
++                for (uint8_t b : raw)
++                {
++                    fprintf(stderr, " %02x", b);
++                }
++                fprintf(stderr, "\n");
++            });
++        }
++
++        postFd = open(device.c_str(), O_NONBLOCK);
++        if (postFd < 0)
++        {
++            fprintf(stderr, "Unable to open: %s\n", device.c_str());
++            return -1;
++        }
++    }
++
+     bool deferSignals = true;
+ 
+     // Add the node to the snoop object and dbus service names.
+@@ -420,6 +558,22 @@ int main(int argc, char* argv[])
+             reporterSource.emplace(
+                 event, postFd, EPOLLIN,
+                 std::bind_front(PostCodeEventHandler, &reporter));
++
++            if (decoder->getMode() == PostCodeDecoder::Mode::PCC)
++            {
++                // Emits 8/16-bit codes that are not followed by another code.
++                pccFlushTimer.emplace(
++                    event, sdeventplus::Clock<Monotonic>(event).now(),
++                    std::chrono::milliseconds(1),
++                    [&reporter](auto&, auto) {
++                        PostCodeDecoder::Code code;
++                        if (decoder->flush(code))
++                        {
++                            publishPostCode(&reporter, code);
++                        }
++                    });
++                pccFlushTimer->set_enabled(sdeventplus::source::Enabled::Off);
++            }
+         }
+         // Enable bus to handle incoming IO and bus events
+         auto intCb = [](sdeventplus::source::Signal& source,
+@@ -431,7 +585,10 @@ int main(int argc, char* argv[])
+         stdplus::signal::block(SIGTERM);
+         sdeventplus::source::Signal(event, SIGTERM, std::move(intCb))
+             .set_floating(true);
+-        return sdeventplus::utility::loopWithBus(event, bus);
++        int ret = sdeventplus::utility::loopWithBus(event, bus);
++        // The timer callback refers to 'reporter', drop it before it goes away.
++        pccFlushTimer.reset();
++        return ret;
+     }
+     catch (const std::exception& e)
+     {
+diff --git a/test/meson.build b/test/meson.build
+index 1dc52ee..bccc700 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -3,7 +3,7 @@ gmock = dependency('gmock', disabler: true, required: build_tests)
+ phosphor_dbus_interfaces = dependency('phosphor-dbus-interfaces')
+ sdbusplus = dependency('sdbusplus')
+ 
+-tests = ['post_reporter_test']
++tests = ['post_reporter_test', 'postcode_decoder_test']
+ 
+ foreach t : tests
+     test(
+diff --git a/test/postcode_decoder_test.cpp b/test/postcode_decoder_test.cpp
+new file mode 100644
+index 0000000..e6d4971
+--- /dev/null
++++ b/test/postcode_decoder_test.cpp
+@@ -0,0 +1,235 @@
++#include "lpcsnoop/postcode_decoder.hpp"
++
++#include <cstdint>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using Code = PostCodeDecoder::Code;
++using Mode = PostCodeDecoder::Mode;
++using ByteOrder = PostCodeDecoder::ByteOrder;
++
++static std::vector<Code> feedAll(PostCodeDecoder& d,
++                                 const std::vector<uint8_t>& raw)
++{
++    std::vector<Code> out;
++    d.feed(raw, out);
++    return out;
++}
++
++/* ---------------- LSB first (default) ---------------- */
++
++TEST(PostCodeDecoderLsb, SnoopPadsEachByte)
++{
++    PostCodeDecoder d(Mode::Snoop, 4, ByteOrder::LSB);
++    auto out = feedAll(d, {0x12, 0xab});
++    ASSERT_EQ(out.size(), 2u);
++    EXPECT_EQ(out[0], (Code{0x12, 0x00, 0x00, 0x00}));
++    EXPECT_EQ(out[1], (Code{0xab, 0x00, 0x00, 0x00}));
++}
++
++TEST(PostCodeDecoderLsb, Pcc32BitPortOrder)
++{
++    // 0x80=0x92 0x81=0xcf 0x82=0x00 0x83=0x50 -> 0x5000CF92
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    auto out = feedAll(d, {0x92, 0x40, 0xcf, 0x41, 0x00, 0x42, 0x50, 0x43});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0x92, 0xcf, 0x00, 0x50}));
++}
++
++TEST(PostCodeDecoderLsb, PccMixedLengths)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    auto out = feedAll(d, {0x12, 0x40,             //
++                           0x56, 0x40, 0x34, 0x41, //
++                           0x78, 0x40});
++    ASSERT_EQ(out.size(), 2u);
++    EXPECT_EQ(out[0], (Code{0x12, 0x00, 0x00, 0x00}));
++    EXPECT_EQ(out[1], (Code{0x56, 0x34, 0x00, 0x00}));
++    Code last;
++    ASSERT_TRUE(d.flush(last));
++    EXPECT_EQ(last, (Code{0x78, 0x00, 0x00, 0x00}));
++}
++
++TEST(PostCodeDecoderLsb, PccNoTruncationWhenShorterPad)
++{
++    PostCodeDecoder d(Mode::PCC, 1, ByteOrder::LSB);
++    auto out = feedAll(d, {0x56, 0x40, 0x34, 0x41, 0x12, 0x40});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0x56, 0x34}));
++}
++
++/* ---------------- MSB first ---------------- */
++
++TEST(PostCodeDecoderMsb, SnoopPadsEachByte)
++{
++    PostCodeDecoder d(Mode::Snoop, 4, ByteOrder::MSB);
++    auto out = feedAll(d, {0x12, 0xab});
++    ASSERT_EQ(out.size(), 2u);
++    EXPECT_EQ(out[0], (Code{0x00, 0x00, 0x00, 0x12}));
++    EXPECT_EQ(out[1], (Code{0x00, 0x00, 0x00, 0xab}));
++    EXPECT_FALSE(d.pending());
++}
++
++TEST(PostCodeDecoderMsb, SnoopNoPadding)
++{
++    PostCodeDecoder d(Mode::Snoop, 1, ByteOrder::MSB);
++    auto out = feedAll(d, {0x55});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0x55}));
++}
++
++TEST(PostCodeDecoderMsb, Pcc32BitFromRealDump)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::MSB);
++    auto out = feedAll(d, {0x43, 0x40, 0x8a, 0x41, 0x24, 0x42, 0xe5, 0x43,
++                           0x45, 0x40, 0x81, 0x41, 0x24, 0x42, 0xe5, 0x43});
++    ASSERT_EQ(out.size(), 2u);
++    EXPECT_EQ(out[0], (Code{0xe5, 0x24, 0x8a, 0x43}));
++    EXPECT_EQ(out[1], (Code{0xe5, 0x24, 0x81, 0x45}));
++    EXPECT_FALSE(d.pending());
++}
++
++TEST(PostCodeDecoderMsb, PccMixedLengths)
++{
++    // outb 0x12, outw 0x3456, outl 0xE5248A43, outb 0x78 (flushed by timer)
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::MSB);
++    auto out = feedAll(d, {0x12, 0x40,                         //
++                           0x56, 0x40, 0x34, 0x41,             //
++                           0x43, 0x40, 0x8a, 0x41, 0x24, 0x42, //
++                           0xe5, 0x43,                         //
++                           0x78, 0x40});
++    ASSERT_EQ(out.size(), 3u);
++    EXPECT_EQ(out[0], (Code{0x00, 0x00, 0x00, 0x12}));
++    EXPECT_EQ(out[1], (Code{0x00, 0x00, 0x34, 0x56}));
++    EXPECT_EQ(out[2], (Code{0xe5, 0x24, 0x8a, 0x43}));
++
++    EXPECT_TRUE(d.pending());
++    Code last;
++    ASSERT_TRUE(d.flush(last));
++    EXPECT_EQ(last, (Code{0x00, 0x00, 0x00, 0x78}));
++    EXPECT_FALSE(d.pending());
++    EXPECT_FALSE(d.flush(last));
++}
++
++TEST(PostCodeDecoderMsb, PccNoTruncationWhenShorterPad)
++{
++    PostCodeDecoder d(Mode::PCC, 1, ByteOrder::MSB);
++    auto out = feedAll(d, {0x56, 0x40, 0x34, 0x41, 0x12, 0x40});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0x34, 0x56}));
++    Code last;
++    ASSERT_TRUE(d.flush(last));
++    EXPECT_EQ(last, (Code{0x12}));
++}
++
++/* ---------------- framing (order independent) ---------------- */
++
++TEST(PostCodeDecoder, PccRecordSplitAcrossReads)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::MSB);
++    std::vector<Code> out;
++    d.feed(std::vector<uint8_t>{0x43, 0x40, 0x8a}, out);
++    EXPECT_TRUE(out.empty());
++    d.feed(std::vector<uint8_t>{0x41, 0x24, 0x42, 0xe5, 0x43}, out);
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0xe5, 0x24, 0x8a, 0x43}));
++}
++
++TEST(PostCodeDecoder, PccResyncAfterLostByte)
++{
++    // Starts mid-code (offset 2), then loses offset 1 of the next code.
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::MSB);
++    auto out = feedAll(d, {0x24, 0x42, 0xe5, 0x43, //
++                           0x43, 0x40, 0x24, 0x42, 0xe5, 0x43, //
++                           0x45, 0x40, 0x81, 0x41, 0x24, 0x42, 0xe5, 0x43});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0xe5, 0x24, 0x81, 0x45}));
++    EXPECT_GT(d.droppedRecords(), 0u);
++}
++
++/* ---------------- anomaly reporting ---------------- */
++
++struct Reported
++{
++    PostCodeDecoder::Anomaly why;
++    std::vector<uint8_t> raw;
++};
++
++static void attach(PostCodeDecoder& d, std::vector<Reported>& log)
++{
++    d.setAnomalyHandler(
++        [&log](PostCodeDecoder::Anomaly why, std::span<const uint8_t> raw) {
++            log.push_back({why, std::vector<uint8_t>(raw.begin(), raw.end())});
++        });
++}
++
++TEST(PostCodeDecoderAnomaly, NormalPatternReportsNothing)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    std::vector<Reported> log;
++    attach(d, log);
++    feedAll(d, {0x43, 0x40, 0x8a, 0x41, 0x24, 0x42, 0xe5, 0x43, //
++                0x45, 0x40, 0x81, 0x41, 0x24, 0x42, 0xe5, 0x43});
++    EXPECT_TRUE(log.empty());
++}
++
++TEST(PostCodeDecoderAnomaly, IncompleteEndedByNextStart)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    std::vector<Reported> log;
++    attach(d, log);
++    feedAll(d, {0x11, 0x40, 0x22, 0x41, 0x33, 0x42, 0x44, 0x43, //
++                0x56, 0x40, 0x34, 0x41,                         //
++                0x43, 0x40});
++    ASSERT_EQ(log.size(), 1u);
++    EXPECT_EQ(log[0].why, PostCodeDecoder::Anomaly::Incomplete);
++    EXPECT_EQ(log[0].raw, (std::vector<uint8_t>{0x44, 0x43, 0x56, 0x40, 0x34,
++                                                0x41, 0x43, 0x40}));
++}
++
++TEST(PostCodeDecoderAnomaly, IncompleteEndedByTimeout)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    std::vector<Reported> log;
++    attach(d, log);
++    feedAll(d, {0x12, 0x40});
++    Code c;
++    ASSERT_TRUE(d.flush(c));
++    ASSERT_EQ(log.size(), 1u);
++    EXPECT_EQ(log[0].why, PostCodeDecoder::Anomaly::Incomplete);
++    EXPECT_EQ(log[0].raw, (std::vector<uint8_t>{0x12, 0x40}));
++}
++
++TEST(PostCodeDecoderAnomaly, OutOfSequenceReportedOncePerResync)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    std::vector<Reported> log;
++    attach(d, log);
++    // 0x41 missing: 0x42 breaks, 0x43 is part of the same resync.
++    feedAll(d, {0x43, 0x40, 0x24, 0x42, 0xe5, 0x43, //
++                0x45, 0x40, 0x81, 0x41, 0x24, 0x42, 0xe5, 0x43});
++    ASSERT_EQ(log.size(), 1u);
++    EXPECT_EQ(log[0].why, PostCodeDecoder::Anomaly::OutOfSequence);
++    EXPECT_EQ(log[0].raw, (std::vector<uint8_t>{0x43, 0x40, 0x24, 0x42}));
++}
++
++TEST(PostCodeDecoderAnomaly, BadAddress)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::LSB);
++    std::vector<Reported> log;
++    attach(d, log);
++    feedAll(d, {0x43, 0x40, 0x8a, 0x00});
++    ASSERT_EQ(log.size(), 1u);
++    EXPECT_EQ(log[0].why, PostCodeDecoder::Anomaly::BadAddress);
++    EXPECT_EQ(log[0].raw, (std::vector<uint8_t>{0x43, 0x40, 0x8a, 0x00}));
++}
++
++TEST(PostCodeDecoder, PccInvalidAddressDropsPartial)
++{
++    PostCodeDecoder d(Mode::PCC, 4, ByteOrder::MSB);
++    auto out = feedAll(d, {0x43, 0x40, 0x8a, 0x00, //
++                           0x11, 0x40, 0x22, 0x41, 0x33, 0x42, 0x44, 0x43});
++    ASSERT_EQ(out.size(), 1u);
++    EXPECT_EQ(out[0], (Code{0x44, 0x33, 0x22, 0x11}));
++}
+-- 
+2.43.0
+

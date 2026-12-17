@@ -1,0 +1,66 @@
+From 013b2da1d32d588786dc1185fe428cafa0be05db Mon Sep 17 00:00:00 2001
+From: Daniel Tsai <daniel.wc.tsai@mitaccomputing.com>
+Date: Tue, 3 Nov 2026 15:59:44 +0800
+Subject: [PATCH] network/ipv4ll: drop stale IPv4LL address on lost
+
+With LinkLocalAddressing=yes and DHCP toggled from "no" to "ipv4" by a
+reload, the IPv4 link-local address acquired while DHCP was disabled is
+never removed after a DHCPv4 lease is acquired:
+
+1. link_drop_ipv4ll_config() keeps the address, since IPv4LL is still
+   enabled, and only unrefs the sd_ipv4ll client.
+2. A new sd_ipv4ll client is created and started, because the DHCPv4
+   client is not created yet when link_acquire_dynamic_ipv4_conf() runs.
+3. The DHCPv4 lease is acquired while the new client is still probing,
+   and dhcp4_check_ready() calls sd_ipv4ll_stop(). The STOP event calls
+   ipv4ll_address_lost(), but sd_ipv4ll_get_address() returns -ENOENT
+   as the new client has not claimed an address yet, so nothing is
+   removed.
+
+The stale 169.254.x.x address then stays on the interface next to the
+DHCPv4 address until the link goes down.
+
+When the client has no claimed address, drop all addresses whose source
+is IPv4LL, as link_drop_ipv4ll_config() already does when IPv4LL is
+disabled.
+
+Upstream-Status: Pending
+---
+ src/network/networkd-ipv4ll.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/network/networkd-ipv4ll.c b/src/network/networkd-ipv4ll.c
+index 046e4ca..e11663f 100644
+--- a/src/network/networkd-ipv4ll.c
++++ b/src/network/networkd-ipv4ll.c
+@@ -64,9 +64,24 @@ static int ipv4ll_address_lost(Link *link) {
+         link->ipv4ll_address_configured = false;
+ 
+         r = address_new_from_ipv4ll(link, &address);
+-        if (r == -ENOENT)
+-                return 0;
+-        if (r < 0)
++        if (r == -ENOENT) {
++		/* Not claimed yet, but an address from the previous client may be kept on
++                 * reconfigure. Drop it, otherwise it is never removed. */
++                Address *a;
++                int ret = 0;
++
++                SET_FOREACH(a, link->addresses) {
++                        if (a->source != NETWORK_CONFIG_SOURCE_IPV4LL)
++                                continue;
++
++                        assert(a->family == AF_INET);
++                        log_link_debug(link, "IPv4 link-local release stale "IPV4_ADDRESS_FMT_STR,
++                                       IPV4_ADDRESS_FMT_VAL(a->in_addr.in));
++                        RET_GATHER(ret, address_remove_and_cancel(a, link));
++                }
++                return ret;
++        }
++	if (r < 0)
+                 return r;
+ 
+         log_link_debug(link, "IPv4 link-local release "IPV4_ADDRESS_FMT_STR,
+-- 
+2.43.0
+

@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart Network IPMI daemon after VLAN event %I
+Wants=xyz.openbmc_project.Network.service
+After=xyz.openbmc_project.Network.service
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXECDIR@/phosphor-ipmi-net-vlan-restart %I

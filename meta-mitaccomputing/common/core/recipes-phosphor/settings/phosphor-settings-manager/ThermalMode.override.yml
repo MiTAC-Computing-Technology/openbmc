@@ -1,0 +1,7 @@
+/xyz/openbmc_project/control/thermal_mode:
+    - Interface: xyz.openbmc_project.Control.ThermalMode
+      Properties:
+          Current:
+              Default: '"Acoustic"'
+          Supported:
+              Default: '{"Acoustic", "Performance"}'

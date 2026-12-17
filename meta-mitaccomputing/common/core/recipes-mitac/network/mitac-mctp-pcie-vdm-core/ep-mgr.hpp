@@ -142,6 +142,9 @@ class MCTPBridge: public MCTPEndPoint
         struct RoutingTableConfig* _routingTableConfig;
         void dumpRoutingTable(std::vector<std::uint8_t>& table);
         void handleRoutingTableUpdate(std::vector<std::uint8_t>& oldTable, std::vector<std::uint8_t>& newTable);
+        // Retries the message type query of endpoints where it failed and
+        // binds drivers to those that answer.
+        void retryEndpointMessageTypes();
         boost::asio::steady_timer _RTTimer;
 
         MctpNetlinkIntf* _mctpNLIntf;

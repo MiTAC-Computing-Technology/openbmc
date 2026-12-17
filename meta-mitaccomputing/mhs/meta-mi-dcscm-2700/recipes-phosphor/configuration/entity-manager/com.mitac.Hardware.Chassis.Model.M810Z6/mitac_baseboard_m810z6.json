@@ -1,0 +1,965 @@
+{
+  "Exposes": [
+    {
+      "Address": "$address",
+      "Bus": "$bus",
+      "Name": "Baseboard FRU",
+      "Type": "EEPROM_24C256"
+    },
+    {
+      "Address": "0x70",
+      "Bus": "$bus",
+      "ChannelNames": [
+        "ch0",
+        "ch1",
+        "ch2",
+        "ch3"
+      ],
+      "Name": "MUX_U20",
+      "MuxIdleMode": "Disconnect",
+      "Type": "PCA9546Mux"
+    },
+    {
+      "Address": "0x71",
+      "Bus": "$bus - 1",
+      "ChannelNames": [
+        "ch0",
+        "ch1",
+        "ch2",
+        "ch3"
+      ],
+      "Name": "MUX_U3",
+      "MuxIdleMode": "Disconnect",
+      "Type": "PCA9546Mux"
+    },
+    {
+      "Address": "0x70",
+      "Bus": "13",
+      "ChannelNames": [
+        "ch0",
+        "ch1",
+        "ch2",
+        "ch3",
+        "ch4",
+        "ch5",
+        "ch6",
+        "ch7"
+      ],
+      "Name": "MUX_U33",
+      "MuxIdleMode": "Disconnect",
+      "Type": "PCA9548Mux"
+    },
+    {
+      "Address": "0x71",
+      "Bus": "13",
+      "ChannelNames": [
+        "ch0",
+        "ch1",
+        "ch2",
+        "ch3",
+        "ch4",
+        "ch5",
+        "ch6",
+        "ch7"
+      ],
+      "Name": "MUX_U32",
+      "MuxIdleMode": "Disconnect",
+      "Type": "PCA9548Mux"
+    },
+    {
+      "Address": "0x4D",
+      "MuxChannel": {
+        "MuxName": "MUX_U20",
+        "ChannelName": "ch1"
+      },
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 50
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 45
+        }
+      ],
+      "Name": "Baseboard Inlet_Temp_OCP TEMP_C",
+      "Type": "TMP75"
+    },
+    {
+      "Address": "0x4E",
+      "MuxChannel": {
+        "MuxName": "MUX_U20",
+        "ChannelName": "ch1"
+      },
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 50
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 45
+        }
+      ],
+      "Name": "Baseboard Inlet_Temp_MCIO TEMP_C",
+      "Type": "TMP75"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 16,
+      "Name": "Baseboard CH0_HPM_PVDD_33_DUAL_SCALED",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 17,
+      "Name": "Baseboard CH1_HPM_PVDDCR_0_RUN_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 18,
+      "Name": "Baseboard CH2_HPM_PVDDIO_MEM_RUN_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 19,
+      "Name": "Baseboard CH3_HPM_PVDDCR_1_RUN_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 20,
+      "Name": "Baseboard CH4_HPM_PVDD_18_DUAL_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 21,
+      "Name": "Baseboard CH5_HPM_PVDDIO_RUN_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 22,
+      "Name": "Baseboard CH6_HPM_PVDDCR_SOC_RUN_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 23,
+      "Name": "Baseboard CH7_HPM_P2V5_AUX_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 24,
+      "Name": "Baseboard CH8_HPM_P1V2_AUX_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 25,
+      "Name": "Baseboard CH9_HPM_P3V3_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 26,
+      "Name": "Baseboard CH10_HPM_P12V_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 27,
+      "Name": "Baseboard CH11_HPM_P12V_AUX_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 28,
+      "Name": "Baseboard CH12_HPM_P5V_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 29,
+      "Name": "Baseboard CH13_HPM_FPGA_LIQUID_N VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 30,
+      "Name": "Baseboard CH14_HPM_P3V3_AUX_SCALED VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "EntityId": 7,
+      "EntityInstance": 0,
+      "Index": 31,
+      "Name": "Baseboard CH15_HPM_P1V8_AUX_SENSOR VOLT_V",
+      "Polling": {
+        "Interval": 950
+      },
+      "ScaleFactor": 40,
+      "Type": "ADC"
+    },
+    {
+      "Address": "0x60",
+      "Bus": "$BUS + 4",
+      "Labels": [
+        "temp1",
+        "temp2",
+        "vin",
+        "vout1",
+        "vout2",
+        "iin",
+        "iout1",
+        "iout2"
+      ],
+      "Name": "VR CPU0 P0",
+      "Type": "MP2869",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 13.2
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 12.6
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower non critical",
+          "Severity": 0,
+          "Value": 11.4
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower critical",
+          "Severity": 1,
+          "Value": 10.8
+        }
+      ],
+      "temp1_Name": "Baseboard VR_CPU0_P0_R1 TEMP_C",
+      "temp1_PowerState": "On",
+      "temp2_Name": "Baseboard VR_CPU0_P0_R2 TEMP_C",
+      "temp2_PowerState": "On",
+      "iin_Name": "Baseboard VR_CPU0_P0_IIN CURR_A",
+      "iin_PowerState": "On",
+      "iout1_Name": "Baseboard VR_CPU0_P0_R1_IOUT CURR_A",
+      "iout1_PowerState": "On",
+      "iout2_Name": "Baseboard VR_CPU0_P0_R2_IOUT CURR_A",
+      "iout2_PowerState": "On",
+      "vin_Name": "Baseboard VR_CPU0_P0_VIN VOLT_V",
+      "vin_PowerState": "On",
+      "vout1_Name": "Baseboard VR_CPU0_P0_R1_VOUT VOLT_V",
+      "vout1_PowerState": "On",
+      "vout2_Name": "Baseboard VR_CPU0_P0_R2_VOUT VOLT_V",
+      "vout2_PowerState": "On"
+    },
+    {
+      "Address": "0x62",
+      "Bus": "$BUS + 4",
+      "Labels": [
+        "temp1",
+        "temp2",
+        "vin",
+        "vout1",
+        "vout2",
+        "iin",
+        "iout1",
+        "iout2"
+      ],
+      "Name": "VR CPU0 P1",
+      "Type": "MP29612",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 13.2
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 12.6
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower non critical",
+          "Severity": 0,
+          "Value": 11.4
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower critical",
+          "Severity": 1,
+          "Value": 10.8
+        }
+      ],
+      "temp1_Name": "Baseboard VR_CPU0_P1_R1 TEMP_C",
+      "temp1_PowerState": "On",
+      "temp2_Name": "Baseboard VR_CPU0_P1_R2 TEMP_C",
+      "temp2_PowerState": "On",
+      "iin_Name": "Baseboard VR_CPU0_P1_IIN CURR_A",
+      "iin_PowerState": "On",
+      "iout1_Name": "Baseboard VR_CPU0_P1_R1_IOUT CURR_A",
+      "iout1_PowerState": "On",
+      "iout2_Name": "Baseboard VR_CPU0_P1_R2_IOUT CURR_A",
+      "iout2_PowerState": "On",
+      "vin_Name": "Baseboard VR_CPU0_P1_VIN VOLT_V",
+      "vin_PowerState": "On",
+      "vout1_Name": "Baseboard VR_CPU0_P1_R1_VOUT VOLT_V",
+      "vout1_PowerState": "On",
+      "vout2_Name": "Baseboard VR_CPU0_P1_R2_VOUT VOLT_V",
+      "vout2_PowerState": "On"
+    },
+    {
+      "Address": "0x64",
+      "Bus": "$BUS + 4",
+      "Labels": [
+        "temp1",
+        "temp2",
+        "vin",
+        "vout1",
+        "vout2",
+        "iin",
+        "iout1",
+        "iout2"
+      ],
+      "Name": "VR CPU0 P2",
+      "Type": "MP2869",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non recoverable",
+          "Severity": 4,
+          "Value": 125
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 13.2
+        },
+        {
+          "Direction": "greater than",
+          "Label": "vin",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 12.6
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower non critical",
+          "Severity": 0,
+          "Value": 11.4
+        },
+        {
+          "Direction": "less than",
+          "Label": "vin",
+          "Name": "lower critical",
+          "Severity": 1,
+          "Value": 10.8
+        }
+      ],
+      "temp1_Name": "Baseboard VR_CPU0_P2 TEMP_C",
+      "temp1_PowerState": "On",
+      "temp2_Name": "Baseboard VR_CPU0_P2 TEMP_C",
+      "temp2_PowerState": "On",
+      "iin_Name": "Baseboard VR_CPU0_P2_IIN CURR_A",
+      "iin_PowerState": "On",
+      "iout1_Name": "Baseboard VR_CPU0_P2_R1_IOUT CURR_A",
+      "iout1_PowerState": "On",
+      "iout2_Name": "Baseboard VR_CPU0_P2_R2_IOUT CURR_A",
+      "iout2_PowerState": "On",
+      "vin_Name": "Baseboard VR_CPU0_P2_VIN VOLT_V",
+      "vin_PowerState": "On",
+      "vout1_Name": "Baseboard VR_CPU0_P2_R1_VOUT VOLT_V",
+      "vout1_PowerState": "On",
+      "vout2_Name": "Baseboard VR_CPU0_P2_R2_VOUT VOLT_V",
+      "vout2_PowerState": "On"
+    },
+    {
+      "Name": "CPU 0 TEMP_C",
+      "Type": "I3C_PID",
+      "Bus": 5,
+      "Pid": ["0x118", "0x22400000118", "0x22400000119"],
+      "PowerState": "On",
+      "PollRate": 1,
+      "temp1_Name": "CPU 0 TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        }
+      ]
+    },
+    {
+      "Name": "CPU 0 SBRMI",
+      "Type": "I3C_PID",
+      "Bus": 5,
+      "Pid": ["0x1118", "0x22400001118", "0x22400001119"],
+      "PowerState": "On",
+      "PollRate": 1,
+      "power1_Name": "CPU 0 PWR_W",
+      "temp1_Name": "DIMM 0 TEMP_C",
+      "temp2_Name": "DIMM 1 TEMP_C",
+      "temp3_Name": "DIMM 2 TEMP_C",
+      "temp4_Name": "DIMM 3 TEMP_C",
+      "temp5_Name": "DIMM 4 TEMP_C",
+      "temp6_Name": "DIMM 5 TEMP_C",
+      "temp7_Name": "DIMM 6 TEMP_C",
+      "temp8_Name": "DIMM 7 TEMP_C",
+      "temp9_Name": "DIMM 8 TEMP_C",
+      "temp10_Name": "DIMM 9 TEMP_C",
+      "temp11_Name": "DIMM 10 TEMP_C",
+      "temp12_Name": "DIMM 11 TEMP_C",
+      "temp13_Name": "DIMM 12 TEMP_C",
+      "temp14_Name": "DIMM 13 TEMP_C",
+      "temp15_Name": "DIMM 14 TEMP_C",
+      "temp16_Name": "DIMM 15 TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp1",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp2",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp3",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp3",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp4",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp4",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp5",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp5",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp6",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp6",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp7",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp7",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp8",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp8",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp9",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp9",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp10",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp10",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp11",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp11",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp12",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp12",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp13",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp13",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp14",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp14",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp15",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp15",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp16",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100
+        },
+        {
+          "Direction": "greater than",
+          "Label": "temp16",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95
+        }
+      ]
+    },
+    // DCMI reference System_Total_Power_PWR_W for power reading
+    {
+      "Name": "System_Total_Power_PWR_W",
+      "MaxValue": 18800,
+      "MinValue": 0,
+      // System_Total_Power_PWR_W is sum of PIN from PSUs.
+      "Sensors": [
+        "PSU_0_PIN_PWR_W",
+        "PSU_1_PIN_PWR_W"
+      ],
+      "Type": "Sum",
+      "Units": "Watts"
+    },
+    {
+      "Name": "System_Total_Power_Capacity_PWR_W",
+      "MaxValue": 37600,
+      "MinValue": 0,
+      // System_Total_Power_Capacity_PWR_W is sum of MFR_POUT1_MAX from working PSUs.
+      "Sensors": [
+        "PSU_0_POUT1_CAP_PWR_W",
+        "PSU_1_POUT1_CAP_PWR_W"
+      ],
+      "Type": "Sum",
+      "Units": "Watts"
+    },
+    {
+      "FirmwareInfo": {
+        "CompatibleHardware": "com.mitac.Hardware.M810Z6.SPI.Host",
+        "VendorIANA": 11183
+      },
+      "MuxOutputs": [
+        {
+          "Name": "spi-mux-bios",
+          "Polarity": "High"
+        }
+      ],
+      "Name": "BIOS",
+      "SPIControllerIndex": 1,
+      "SPIDeviceIndex": 0,
+      "Type": "SPIFlash"
+    },
+    {
+      "BDF": 0,
+      "DefaultEID": 0,
+      "GetRoutingInterval": 5,
+      "Index": 1,
+      "Name": "MCTP PCIe",
+      "PhysicalMediumID": "Pcie2",
+      "ReqRetryCount": 2,
+      "ReqToRespTimeMs": 120,
+      "Role": "Endpoint",
+      "TransportBindingType": "MctpPCIe",
+      "Type": "MctpConfiguration"
+    },
+    {
+      "Address": "0x38",
+      "Bus": 10,
+      "Name": "PFR",
+      "Type": "PFR"
+    }
+  ],
+  "Name": "Baseboard M810Z6",
+  "Probe": "xyz.openbmc_project.FruDevice({'BOARD_PRODUCT_NAME': 'M810Z6-*'})",
+  "Type": "Board",
+  "xyz.openbmc_project.Inventory.Item.Board.Motherboard": {},
+  "xyz.openbmc_project.Inventory.Decorator.Asset": {
+    "Manufacturer": "$BOARD_MANUFACTURER",
+    "Model": "$BOARD_PRODUCT_NAME",
+    "PartNumber": "$BOARD_PART_NUMBER",
+    "SerialNumber": "$BOARD_SERIAL_NUMBER"
+  },
+  "xyz.openbmc_project.Inventory.Decorator.AssetTag": {
+    "AssetTag": "$PRODUCT_ASSET_TAG"
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Compatible": {
+    "Names": [
+      "com.mitac.Hardware.Chassis.Model.M810Z6"
+    ]
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Ipmi": {
+    "EntityId": 7,
+    "EntityInstance": 1
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Revision": {
+    "Version": "$PRODUCT_VERSION"
+  }
+}

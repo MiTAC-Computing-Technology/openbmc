@@ -20,6 +20,8 @@
 #include <sys/mman.h>
 #include <sys/fcntl.h>
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <boost/bind.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <xyz/openbmc_project/State/OperatingSystem/Status/server.hpp>
@@ -33,6 +35,15 @@ namespace com::mitac_computing::utility
 using namespace sdbusplus::server::xyz::openbmc_project;
 using HostStateHandler = std::function<void(HostState, HostState)>;
 using PowerState = state::Host::HostState;
+
+namespace
+{
+// Delay between the host assigning the BDF and HostState::postComplete,
+// which starts endpoint discovery.
+constexpr auto postCompleteDelay = std::chrono::seconds(180);
+// How often the remaining time is logged while waiting.
+constexpr auto postCompleteCountdownLog = std::chrono::seconds(30);
+} // namespace
 using OsState = state::operating_system::Status::OSStatus;
 
 HostState hostState = HostState::off;
@@ -167,6 +178,10 @@ void Ast2600PEHRC4HostStateSubject::pollingTask() {
         return;
     }
 
+    // Set while waiting for postComplete, so the remaining time can be logged.
+    std::optional<std::chrono::steady_clock::time_point> postCompleteAt;
+    std::chrono::steady_clock::time_point nextCountdownLog;
+
     this->running = true;
     while (this->running) {
         volatile uint32_t* data_ptr = static_cast<volatile uint32_t*>(mapped_address + offset_in_page);
@@ -183,14 +198,21 @@ void Ast2600PEHRC4HostStateSubject::pollingTask() {
                 lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask Notify HostState::off");
                 this->updateSubject(HostState::off);
                 postCompleteDelayTimer.cancel();
+                postCompleteAt.reset();
             } else {
                 if ((BusNum == 0) && (DevNum ==0)) {
                     lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask Notify HostState::postInProgress");
                     this->updateSubject(HostState::postInProgress);
                     postCompleteDelayTimer.cancel();
+                    postCompleteAt.reset();
                 } else {
-                    lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask BDF assigned by HOST.");
-                    postCompleteDelayTimer.expires_after(std::chrono::seconds(180));
+                    lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask BDF assigned by HOST. "
+                              "HostState::postComplete in {SECONDS} s.",
+                              "SECONDS", static_cast<long>(postCompleteDelay.count()));
+                    const auto now = std::chrono::steady_clock::now();
+                    postCompleteAt = now + postCompleteDelay;
+                    nextCountdownLog = now + postCompleteCountdownLog;
+                    postCompleteDelayTimer.expires_after(postCompleteDelay);
                     postCompleteDelayTimer.async_wait([&](const boost::system::error_code& error) {
                         if (error != boost::asio::error::operation_aborted) {
                             lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask Notify HostState::postComplete");
@@ -198,6 +220,21 @@ void Ast2600PEHRC4HostStateSubject::pollingTask() {
                         }
                     });
                 }
+            }
+        }
+
+        // Countdown to postComplete; the timer above does the notification.
+        if (postCompleteAt) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= *postCompleteAt) {
+                postCompleteAt.reset();
+            } else if (now >= nextCountdownLog) {
+                const auto remaining =
+                    std::chrono::ceil<std::chrono::seconds>(*postCompleteAt - now);
+                lg2::info("Ast2600PEHRC4HostStateSubject::pollingTask HostState::postComplete "
+                          "in {SECONDS} s.",
+                          "SECONDS", static_cast<long>(remaining.count()));
+                nextCountdownLog += postCompleteCountdownLog;
             }
         }
         std::this_thread::sleep_for(std::chrono::seconds(2));

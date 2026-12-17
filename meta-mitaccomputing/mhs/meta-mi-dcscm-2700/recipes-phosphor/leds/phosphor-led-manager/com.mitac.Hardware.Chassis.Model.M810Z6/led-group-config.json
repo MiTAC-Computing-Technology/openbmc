@@ -1,0 +1,877 @@
+{
+    "leds": [
+	{
+            "group" : "bmc_booted",
+            "members" : [
+                {
+                    "Name": "bmc_heartbeat",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+	{
+            "group": "power_on",
+            "members": [
+                {
+                    "Name": "power_on_scm",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 0,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "enclosure_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "enclosure_identify",
+            "members": [
+                {
+                    "Name": "identify",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "fan1_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "fan2_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "fan3_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "fan4_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "group": "fan5_fault",
+            "members": [
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/CPU_0"
+                ]
+            ],
+            "group": "cpu1_identify",
+            "members": [
+                {
+                    "Name": "cpu1_fault_led",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/CPU_0"
+                ]
+            ],
+            "group": "cpu1_fault",
+            "members": [
+                {
+                    "Name": "cpu1_fault_led",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_0"
+                ]
+            ],
+            "group": "dimm_0_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_0_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_0"
+                ]
+            ],
+            "group": "dimm_0_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_0_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_1"
+                ]
+            ],
+            "group": "dimm_1_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_1_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_1"
+                ]
+            ],
+            "group": "dimm_1_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_1_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_2"
+                ]
+            ],
+            "group": "dimm_2_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_2_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_2"
+                ]
+            ],
+            "group": "dimm_2_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_2_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_3"
+                ]
+            ],
+            "group": "dimm_3_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_3_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_3"
+                ]
+            ],
+            "group": "dimm_3_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_3_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_4"
+                ]
+            ],
+            "group": "dimm_4_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_4_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_4"
+                ]
+            ],
+            "group": "dimm_4_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_4_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_5"
+                ]
+            ],
+            "group": "dimm_5_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_5_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_5"
+                ]
+            ],
+            "group": "dimm_5_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_5_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_6"
+                ]
+            ],
+            "group": "dimm_6_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_6_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_6"
+                ]
+            ],
+            "group": "dimm_6_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_6_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_7"
+                ]
+            ],
+            "group": "dimm_7_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_7_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_7"
+                ]
+            ],
+            "group": "dimm_7_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_7_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_8"
+                ]
+            ],
+            "group": "dimm_8_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_8_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_8"
+                ]
+            ],
+            "group": "dimm_8_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_8_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_9"
+                ]
+            ],
+            "group": "dimm_9_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_9_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_9"
+                ]
+            ],
+            "group": "dimm_9_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_9_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_10"
+                ]
+            ],
+            "group": "dimm_10_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_10_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_10"
+                ]
+            ],
+            "group": "dimm_10_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_10_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_11"
+                ]
+            ],
+            "group": "dimm_11_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_11_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_11"
+                ]
+            ],
+            "group": "dimm_11_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_11_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_12"
+                ]
+            ],
+            "group": "dimm_12_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_12_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_12"
+                ]
+            ],
+            "group": "dimm_12_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_12_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_13"
+                ]
+            ],
+            "group": "dimm_13_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_13_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_13"
+                ]
+            ],
+            "group": "dimm_13_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_13_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_14"
+                ]
+            ],
+            "group": "dimm_14_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_14_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_14"
+                ]
+            ],
+            "group": "dimm_14_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_14_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "identified_by",
+                    "identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_15"
+                ]
+            ],
+            "group": "dimm_15_identify",
+            "members": [
+                {
+                    "Name": "bmc_dimm_15_amber",
+                    "Action": "On",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        },
+        {
+            "associations": [
+                [
+                    "fault_identified_by",
+                    "fault_identifying",
+                    "/xyz/openbmc_project/inventory/system/chassis/motherboard/DIMM_15"
+                ]
+            ],
+            "group": "dimm_15_fault",
+            "members": [
+                {
+                    "Name": "bmc_dimm_15_amber",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                },
+                {
+                    "Name": "fault",
+                    "Action": "Blink",
+                    "DutyOn": 50,
+                    "Period": 1000,
+                    "Priority": "On"
+                }
+            ]
+        }
+    ]
+}

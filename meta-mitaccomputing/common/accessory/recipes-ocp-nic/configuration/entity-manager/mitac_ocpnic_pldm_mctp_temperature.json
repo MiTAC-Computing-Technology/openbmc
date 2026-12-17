@@ -1,0 +1,43 @@
+{
+  "Exposes": [
+    {
+      "EntityId": 11,
+      "EntityInstance": 1,
+      "MaxValue": 127.0,
+      "MinValue": -89.0,
+      "Name": "NIC_$NetID_$EID_ASIC_TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 110.0
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 105.0
+        }
+      ],
+      "Timeout": 5.0,
+      "Type": "ExternalSensor",
+      "Units": "DegreesC"
+    }
+  ],
+  "Name": "Broadcom BCM57608 NIC $NetID $EID",
+  "Probe": "xyz.openbmc_project.PLDM.NIC.FRU({'Manufacturer':'Broadcom','PartNumber':'BCM957608'})",
+  "Type": "Board",
+  "xyz.openbmc_project.Inventory.Decorator.Asset": {
+    "Manufacturer": "$Manufacturer",
+    "Model": "$SKU",
+    "PartNumber": "$PartNumber",
+    "SerialNumber": "$SerialNumber"
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Revision": {
+    "Version": "$Version"
+  },
+  "xyz.openbmc_project.Inventory.Item.Chassis": {
+    "Type": "xyz.openbmc_project.Inventory.Item.Chassis.ChassisType.Module"
+  }
+}

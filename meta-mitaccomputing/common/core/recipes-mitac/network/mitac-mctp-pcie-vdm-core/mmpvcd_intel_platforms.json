@@ -1,6 +1,7 @@
 {
   "Drivers": [
-    "/usr/lib/libbrcm-vdm-storelib7-driver.so"
+    "/usr/lib/libbrcm-vdm-storelib7-driver.so",
+    "/usr/lib/mitac-mctp-pcie-vdm-drivers/libmctp-pldm-nic-driver.so"
   ],
   "BusOwners": [
     {

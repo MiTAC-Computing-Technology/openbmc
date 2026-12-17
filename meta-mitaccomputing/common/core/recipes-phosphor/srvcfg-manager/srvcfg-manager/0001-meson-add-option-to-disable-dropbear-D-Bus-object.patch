@@ -1,0 +1,98 @@
+From bfdf9baf16eb6b11cb4be42772be5f5696c48857 Mon Sep 17 00:00:00 2001
+From: "vincent.yen" <vincent.yen@mitaccomputing.com>
+Date: Mon, 12 Oct 2026 00:36:00 +0000
+Subject: [PATCH] meson: add option to disable dropbear D-Bus object
+
+Add a dropbear Meson feature option that is enabled by default to
+preserve the existing behavior.
+
+When the option is disabled, exclude dropbear from the managed service
+list and remove any persisted dropbear entry from srvcfg-mgr.json before
+creating the D-Bus objects. This prevents the dropbear D-Bus object from
+being restored by an existing configuration file.
+
+Tested:
+- Built srvcfg-manager with -Ddropbear=enabled.
+- Built srvcfg-manager with -Ddropbear=disabled.
+- Verified DROPBEAR_SUPPORT is absent from the disabled build.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ meson.build   |  4 ++++
+ meson.options |  7 +++++++
+ src/main.cpp  | 22 +++++++++++++++++++++-
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/meson.build b/meson.build
+index 33cabe3..1fe0e1a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -35,6 +35,10 @@ if (get_option('usb-code-update').allowed())
+     add_project_arguments('-DUSB_CODE_UPDATE', language: 'cpp')
+ endif
+ 
++if (get_option('dropbear').allowed())
++    add_project_arguments('-DDROPBEAR_SUPPORT', language: 'cpp')
++endif
++
+ executable(
+     'phosphor-srvcfg-manager',
+     'src/main.cpp',
+diff --git a/meson.options b/meson.options
+index 615dc79..6f86436 100644
+--- a/meson.options
++++ b/meson.options
+@@ -3,3 +3,10 @@ option(
+     type: 'feature',
+     description: 'Enable USB code update enable/disable feature.',
+ )
++
++option(
++    'dropbear',
++    type: 'feature',
++    value: 'enabled',
++    description: 'Expose the dropbear service configuration on D-Bus.',
++)
+diff --git a/src/main.cpp b/src/main.cpp
+index ab706cb..74192e0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -40,7 +40,10 @@ static std::unordered_map<std::string /* unitName */,
+                           bool /* isSocketActivated */>
+     managedServices = {{"phosphor-ipmi-net", false}, {"bmcweb", false},
+                        {"phosphor-ipmi-kcs", false}, {"obmc-ikvm", false},
+-                       {"obmc-console", false},      {"dropbear", true},
++                       {"obmc-console", false},
++#ifdef DROPBEAR_SUPPORT
++                       {"dropbear", true},
++#endif
+                        {"obmc-console-ssh", true},   {"ssifbridge", false}};
+ 
+ enum class UnitType
+@@ -218,6 +221,23 @@ static inline void handleListUnitsResponse(
+             updateRequired = true;
+         }
+     }
++
++#ifndef DROPBEAR_SUPPORT
++    for (auto it = unitsToMonitor.begin(); it != unitsToMonitor.end();)
++    {
++        if (std::get<static_cast<int>(monitorElement::unitName)>(it->second) ==
++            "dropbear")
++        {
++            it = unitsToMonitor.erase(it);
++            updateRequired = true;
++        }
++        else
++        {
++            ++it;
++        }
++    }
++#endif
++
+     if (!jsonExist || updateRequired)
+     {
+         std::ofstream file(srvCfgMgrFile);
+-- 
+2.43.0
+

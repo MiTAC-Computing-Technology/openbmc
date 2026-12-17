@@ -1,0 +1,32 @@
+{
+  "ConfigurationParent": "/xyz/openbmc_project/inventory/system/board/Broadcom_BCM57608_NIC_$NetID_$EID",
+  "Exposes": [
+    {
+      "EntityId": 11,
+      "EntityInstance": "$TemperatureEntityInstance",
+      "MaxValue": 127.0,
+      "MinValue": -89.0,
+      "Name": "NIC_$NetID_$EID_Port$PortNumber_Optical_TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 100.0
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 95.0
+        }
+      ],
+      "Timeout": 5.0,
+      "Type": "ExternalSensor",
+      "Units": "DegreesC"
+    }
+  ],
+  "Name": "Broadcom BCM57608 NIC $NetID $EID Port $PortNumber Optical Sensor Configuration",
+  "Probe": "xyz.openbmc_project.PLDM.NIC.Port.Configuration({'Manufacturer':'Broadcom','PartNumber':'BCM957608','FRUValid':true})",
+  "Type": "Board"
+}

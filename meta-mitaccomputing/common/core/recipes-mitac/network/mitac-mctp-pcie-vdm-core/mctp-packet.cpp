@@ -22,7 +22,8 @@ namespace com::mitac_computing::mctp
 {
 
 MCTPPacketWrap::MCTPPacketWrap(const bool isMIC, const std::uint8_t msgType, const ssize_t reqSize)
-    :isMIC(isMIC), msgType(msgType), reqData(nullptr), respData(nullptr), verboseLog(false)
+    :isMIC(isMIC), msgType(msgType), reqData(nullptr), respData(nullptr), respSize(0), verboseLog(false), timeoutMs(1000),
+     interimTimeoutMs(10000), interimResponses(0)
 {
     ssize_t fixedSize = reqSize;
     if (fixedSize < 2)
@@ -32,10 +33,15 @@ MCTPPacketWrap::MCTPPacketWrap(const bool isMIC, const std::uint8_t msgType, con
 
     if (isMIC) {
         fixedSize += 4;
-        this->reqData = (std::uint8_t*) malloc(fixedSize);
-        this->msgType |= (isMIC ? 0x80 : 0x00);
-    } else {
-        this->reqData = (std::uint8_t*) malloc(fixedSize);
+        this->msgType |= 0x80;
+    }
+
+    // calloc, not malloc: callers only fill the fields they use, so reserved
+    // fields and unused command dwords must be zero on the wire.
+    this->reqData = (std::uint8_t*) calloc(fixedSize, 1);
+    if (this->reqData == nullptr) {
+        this->reqSize = 0;
+        return;
     }
 
     this->reqData[0] = this->msgType; //Intend to aligned with packet layout.

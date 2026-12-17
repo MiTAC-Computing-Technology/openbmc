@@ -1,0 +1,36 @@
+From d162c8fa3a033f3ebc8d89897ee4678c9cc30a57 Mon Sep 17 00:00:00 2001
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Fri, 18 Sep 2026 03:07:44 +0000
+Subject: [PATCH] Fix GetFanConfig and SetFanConfig commands failed during the
+ CPU preset check.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/oemcommands.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/oemcommands.cpp b/src/oemcommands.cpp
+index 0877cf1..5018fed 100644
+--- a/src/oemcommands.cpp
++++ b/src/oemcommands.cpp
+@@ -1735,7 +1735,7 @@ ipmi::RspType<> ipmiOEMSetFanConfig(
+         {
+             return ipmi::responseInvalidFieldRequest();
+         }
+-        if (!cpuPresent("cpu" + std::to_string(*dimmGroupId)))
++        if (!cpuPresent("CPU_" + std::to_string(*dimmGroupId)))
+         {
+             return ipmi::responseInvalidFieldRequest();
+         }
+@@ -1808,7 +1808,7 @@ ipmi::RspType<uint8_t, // profile support map
+         return ipmi::responseInvalidFieldRequest();
+     }
+ 
+-    bool cpuStatus = cpuPresent("cpu" + std::to_string(dimmGroupId));
++    bool cpuStatus = cpuPresent("CPU_" + std::to_string(dimmGroupId));
+ 
+     if (!cpuStatus)
+     {
+-- 
+2.45.2
+

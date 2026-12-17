@@ -1,0 +1,125 @@
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Wed, 7 Oct 2026 10:00:00 +0800
+Subject: [PATCH] Support configuration-only records under existing inventory
+
+Allow an optional ConfigurationParent to publish Exposes beneath an existing
+inventory item without creating another Inventory Item, Board, AddObject
+method, decorator or topology entry for the configuration record.
+
+This lets independently probed NIC port sensors belong to their NIC inventory
+rather than being exposed as extra boards in the Web UI. Records without the
+new property retain their existing behavior. Configuration interfaces remain
+owned by their original record for independent removal.
+
+Upstream-Status: Pending
+Signed-off-by: Allen Lin <mingchih.lin@mitaccomputing.com>
+---
+diff --git a/schemas/global.json b/schemas/global.json
+index e74546d..c2e2e05 100644
+--- a/schemas/global.json
++++ b/schemas/global.json
+@@ -10,6 +10,11 @@
+                 "Bus": {
+                     "type": "string"
+                 },
++                "ConfigurationParent": {
++                    "description": "Publish only Exposes under this existing inventory object, without creating an Inventory Item for this record. Property templates are supported.",
++                    "type": "string",
++                    "pattern": "^/xyz/openbmc_project/inventory/system(/[A-Za-z0-9_$]+)+$"
++                },
+                 "Exposes": {
+                     "description": "The schema for the exposes property. The exposes property must be an array where elements are of type EMExposesElement.  The exposes property is the heterogeneous configuration data exported to DBus upon a probe match.",
+                     "type": "array",
+diff --git a/src/entity_manager/entity_manager.cpp b/src/entity_manager/entity_manager.cpp
+index c81822e..8d2d9e9 100644
+--- a/src/entity_manager/entity_manager.cpp
++++ b/src/entity_manager/entity_manager.cpp
+@@ -189,29 +189,52 @@ void postToDbus(const nlohmann::json& newConfiguration,
+         boardPath += "/";
+         boardPath += boardName;
+ 
+-        std::shared_ptr<sdbusplus::asio::dbus_interface> inventoryIface =
+-            dbus_interface::createInterface(
+-                objServer, boardPath, "xyz.openbmc_project.Inventory.Item",
+-                boardName);
+-
+-        std::shared_ptr<sdbusplus::asio::dbus_interface> boardIface =
+-            dbus_interface::createInterface(
+-                objServer, boardPath,
+-                "xyz.openbmc_project.Inventory.Item." + boardType,
+-                boardNameOrig);
++        // Configuration-only records contribute Exposes to an existing
++        // inventory parent. Keep record ownership separate for removal, but
++        // do not create or modify the parent's inventory interfaces.
++        auto configParent = boardValues.find("ConfigurationParent");
++        const bool publishInventory = configParent == boardValues.end();
++        if (!publishInventory)
++        {
++            const auto* parent = configParent->get_ptr<const std::string*>();
++            static const std::regex inventoryPathRegex(
++                "^/xyz/openbmc_project/inventory/system(/[A-Za-z0-9_]+)+$");
++            if (parent == nullptr ||
++                !std::regex_match(*parent, inventoryPathRegex))
++            {
++                std::cerr << "Invalid ConfigurationParent for " << boardNameOrig
++                          << '\n';
++                continue;
++            }
++            boardPath = *parent;
++        }
++        else
++        {
++            std::shared_ptr<sdbusplus::asio::dbus_interface> inventoryIface =
++                dbus_interface::createInterface(
++                    objServer, boardPath, "xyz.openbmc_project.Inventory.Item",
++                    boardName);
+ 
+-        dbus_interface::createAddObjectMethod(
+-            jsonPointerPath, boardPath, systemConfiguration, objServer,
+-            boardNameOrig);
++            std::shared_ptr<sdbusplus::asio::dbus_interface> boardIface =
++                dbus_interface::createInterface(
++                    objServer, boardPath,
++                    "xyz.openbmc_project.Inventory.Item." + boardType,
++                    boardNameOrig);
++
++            dbus_interface::createAddObjectMethod(
++                jsonPointerPath, boardPath, systemConfiguration, objServer,
++                boardNameOrig);
+ 
+-        dbus_interface::populateInterfaceFromJson(
+-            systemConfiguration, jsonPointerPath, boardIface, boardValues,
+-            objServer);
++            dbus_interface::populateInterfaceFromJson(
++                systemConfiguration, jsonPointerPath, boardIface, boardValues,
++                objServer);
++        }
+         jsonPointerPath += "/";
+         // iterate through board properties
+         for (const auto& [propName, propValue] : boardValues.items())
+         {
+-            if (propValue.type() == nlohmann::json::value_t::object)
++            if (publishInventory &&
++                propValue.type() == nlohmann::json::value_t::object)
+             {
+                 std::shared_ptr<sdbusplus::asio::dbus_interface> iface =
+                     dbus_interface::createInterface(objServer, boardPath,
+@@ -380,10 +403,16 @@ void postToDbus(const nlohmann::json& newConfiguration,
+                 systemConfiguration, jsonPointerPath, itemIface, item,
+                 objServer, getPermission(itemType));
+ 
+-            topology.addBoard(boardPath, boardType, boardNameOrig, item);
++            if (publishInventory)
++            {
++                topology.addBoard(boardPath, boardType, boardNameOrig, item);
++            }
+         }
+ 
+-        newBoards.emplace(boardPath, boardNameOrig);
++        if (publishInventory)
++        {
++            newBoards.emplace(boardPath, boardNameOrig);
++        }
+     }
+ 
+     for (const auto& [assocPath, assocPropValue] :

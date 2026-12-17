@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Mon, 19 Oct 2026 20:00:00 +0800
+Subject: [PATCH] mapper: preserve parents with application interfaces
+
+InterfacesAdded may register exactly three application interfaces without
+the default D-Bus interfaces. Do not treat such a live object as an unused
+synthetic parent when its last child disappears during topology updates.
+Compare the complete default interface set instead of just its size.
+
+Move parent cleanup into processing.cpp so the production helper can be
+covered by regression tests without linking the daemon main loop. Preserve
+the existing owner, descendant, recursion and empty-interface behavior.
+
+Upstream-Status: Pending
+
+Signed-off-by: Allen Lin <mingchih.lin@mitaccomputing.com>
+---
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -319,68 +319,6 @@
+         },
+         "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+         "ListNames");
+-}
+-
+-// Remove parents of the passed in path that:
+-// 1) Only have the 3 default interfaces on them
+-//    - Means D-Bus created these, not application code,
+-//      with the Properties, Introspectable, and Peer ifaces
+-// 2) Have no other child for this owner
+-void removeUnneededParents(const std::string& objectPath,
+-                           const std::string& owner,
+-                           InterfaceMapType& interfaceMap)
+-{
+-    auto parent = objectPath;
+-
+-    while (true)
+-    {
+-        auto pos = parent.find_last_of('/');
+-        if ((pos == std::string::npos) || (pos == 0))
+-        {
+-            break;
+-        }
+-        parent = parent.substr(0, pos);
+-
+-        auto parentIt = interfaceMap.find(parent);
+-        if (parentIt == interfaceMap.end())
+-        {
+-            break;
+-        }
+-
+-        auto ifacesIt = parentIt->second.find(owner);
+-        if (ifacesIt == parentIt->second.end())
+-        {
+-            break;
+-        }
+-
+-        if (ifacesIt->second.size() != 3)
+-        {
+-            break;
+-        }
+-
+-        auto childPath = parent + '/';
+-
+-        // Remove this parent if there isn't a remaining child on this owner
+-        auto child = std::find_if(
+-            interfaceMap.begin(), interfaceMap.end(),
+-            [&owner, &childPath](const auto& entry) {
+-                return entry.first.starts_with(childPath) &&
+-                       (entry.second.find(owner) != entry.second.end());
+-            });
+-
+-        if (child == interfaceMap.end())
+-        {
+-            parentIt->second.erase(ifacesIt);
+-            if (parentIt->second.empty())
+-            {
+-                interfaceMap.erase(parentIt);
+-            }
+-        }
+-        else
+-        {
+-            break;
+-        }
+-    }
+ }
+
+ int main()
+diff --git a/src/processing.cpp b/src/processing.cpp
+--- a/src/processing.cpp
++++ b/src/processing.cpp
+@@ -94,6 +94,68 @@
+             continue;
+         }
+         pathIt++;
++    }
++}
++
++void removeUnneededParents(const std::string& objectPath,
++                           const std::string& owner,
++                           InterfaceMapType& interfaceMap)
++{
++    static const InterfaceNames defaultInterfaces{
++        "org.freedesktop.DBus.Introspectable", "org.freedesktop.DBus.Peer",
++        "org.freedesktop.DBus.Properties"};
++    auto parent = objectPath;
++
++    while (true)
++    {
++        auto pos = parent.find_last_of('/');
++        if ((pos == std::string::npos) || (pos == 0))
++        {
++            break;
++        }
++        parent = parent.substr(0, pos);
++
++        auto parentIt = interfaceMap.find(parent);
++        if (parentIt == interfaceMap.end())
++        {
++            break;
++        }
++
++        auto ifacesIt = parentIt->second.find(owner);
++        if (ifacesIt == parentIt->second.end())
++        {
++            break;
++        }
++
++        // InterfacesAdded can register exactly three application interfaces.
++        // A count of three does not make a live object a synthetic parent.
++        if (ifacesIt->second != defaultInterfaces)
++        {
++            break;
++        }
++
++        auto childPath = parent + '/';
++
++        // Remove this parent if there isn't a remaining child on this owner.
++        auto child = std::find_if(
++            interfaceMap.begin(), interfaceMap.end(),
++            [&owner, &childPath](const auto& entry) {
++                return entry.first.starts_with(childPath) &&
++                       (entry.second.find(owner) != entry.second.end());
++            });
++
++        if (child == interfaceMap.end())
++        {
++            parentIt->second.erase(ifacesIt);
++            if (parentIt->second.empty())
++            {
++                interfaceMap.erase(parentIt);
++            }
++        }
++        else
++        {
++            break;
++        }
+     }
+ }
+
+diff --git a/src/processing.hpp b/src/processing.hpp
+--- a/src/processing.hpp
++++ b/src/processing.hpp
+@@ -68,6 +68,16 @@
+     InterfaceMapType& interfaceMap, AssociationMaps& assocMaps,
+     sdbusplus::asio::object_server& server);
+
++/** @brief Remove unused synthetic parents owned by a service.
++ *
++ * Only parents with exactly the three default D-Bus interface names and no
++ * remaining descendant for this owner may be removed. Live application
++ * interfaces, including sets of exactly three, must remain indexed.
++ */
++void removeUnneededParents(const std::string& objectPath,
++                           const std::string& owner,
++                           InterfaceMapType& interfaceMap);
++
+ /** @brief Handle an interfaces added signal
+  *
+  * @param[in] io                  - io context
+diff --git a/src/test/meson.build b/src/test/meson.build
+--- a/src/test/meson.build
++++ b/src/test/meson.build
+@@ -8,6 +8,7 @@
+     ['associations', [associations_cpp_dep]],
+     ['name_change', [associations_cpp_dep, processing_cpp_dep]],
+     ['interfaces_added', [associations_cpp_dep, processing_cpp_dep]],
++    ['remove_parents', [associations_cpp_dep, processing_cpp_dep]],
+     ['handler', [handler_cpp_dep, sdbusplus, phosphor_dbus_interfaces]],
+ ]
+
+diff --git a/src/test/remove_parents.cpp b/src/test/remove_parents.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/test/remove_parents.cpp
+@@ -0,0 +1,139 @@
++#include "src/processing.hpp"
++
++#include <gtest/gtest.h>
++
++namespace
++{
++const std::string owner = "xyz.openbmc_project.PLDMMctpNIC";
++const std::string otherOwner = "xyz.openbmc_project.Other";
++const std::string parent = "/xyz/openbmc_project/pldm/nic/net1_eid72";
++const std::string removedChild = parent + "/controller0";
++const InterfaceNames defaults{"org.freedesktop.DBus.Introspectable",
++                              "org.freedesktop.DBus.Peer",
++                              "org.freedesktop.DBus.Properties"};
++const InterfaceNames nicInterfaces{
++    "xyz.openbmc_project.Inventory.Decorator.Asset",
++    "xyz.openbmc_project.PLDM.NIC.Endpoint",
++    "xyz.openbmc_project.PLDM.NIC.FRU"};
++} // namespace
++
++TEST(RemoveParents, RetainsThreeApplicationInterfaces)
++{
++    InterfaceMapType map;
++    map[parent][owner] = nicInterfaces;
++    removeUnneededParents(removedChild, owner, map);
++    ASSERT_TRUE(map.contains(parent));
++    EXPECT_EQ(map.at(parent).at(owner), nicInterfaces);
++}
++
++TEST(RemoveParents, RetainsMixedDefaultAndApplicationInterfaces)
++{
++    InterfaceMapType map;
++    const InterfaceNames interfaces{"org.freedesktop.DBus.Introspectable",
++                                    "org.freedesktop.DBus.Properties",
++                                    "xyz.openbmc_project.PLDM.NIC.FRU"};
++    map[parent][owner] = interfaces;
++    removeUnneededParents(removedChild, owner, map);
++    ASSERT_TRUE(map.contains(parent));
++    EXPECT_EQ(map.at(parent).at(owner), interfaces);
++}
++
++TEST(RemoveParents, RetainsApplicationInterfaceAlongsideDefaults)
++{
++    InterfaceMapType map;
++    auto interfaces = defaults;
++    interfaces.emplace("xyz.openbmc_project.PLDM.NIC.FRU");
++    map[parent][owner] = interfaces;
++    removeUnneededParents(removedChild, owner, map);
++    ASSERT_TRUE(map.contains(parent));
++    EXPECT_EQ(map.at(parent).at(owner), interfaces);
++}
++
++TEST(RemoveParents, RemovesUnusedDefaultOnlyParent)
++{
++    InterfaceMapType map;
++    map[parent][owner] = defaults;
++    removeUnneededParents(removedChild, owner, map);
++    EXPECT_FALSE(map.contains(parent));
++}
++
++TEST(RemoveParents, RetainsDefaultParentWithLiveDescendant)
++{
++    InterfaceMapType map;
++    map[parent][owner] = defaults;
++    map[parent + "/branch/port1"][owner] = {
++        "xyz.openbmc_project.PLDM.NIC.Port"};
++    removeUnneededParents(removedChild, owner, map);
++    EXPECT_EQ(map.at(parent).at(owner), defaults);
++}
++
++TEST(RemoveParents, IgnoresSimilarPathPrefix)
++{
++    InterfaceMapType map;
++    map[parent][owner] = defaults;
++    map[parent + "_other/port1"][owner] = {"xyz.openbmc_project.PLDM.NIC.Port"};
++    removeUnneededParents(removedChild, owner, map);
++    EXPECT_FALSE(map.contains(parent));
++    EXPECT_TRUE(map.contains(parent + "_other/port1"));
++}
++
++TEST(RemoveParents, PreservesOtherOwner)
++{
++    InterfaceMapType map;
++    map[parent][owner] = defaults;
++    map[parent][otherOwner] = nicInterfaces;
++    map[parent + "/port1"][otherOwner] = nicInterfaces;
++    removeUnneededParents(removedChild, owner, map);
++    ASSERT_TRUE(map.contains(parent));
++    EXPECT_FALSE(map.at(parent).contains(owner));
++    EXPECT_EQ(map.at(parent).at(otherOwner), nicInterfaces);
++    EXPECT_TRUE(map.contains(parent + "/port1"));
++}
++
++TEST(RemoveParents, RecursivelyRemovesOnlyDefaultAncestors)
++{
++    InterfaceMapType map;
++    const std::string ancestor = "/xyz/openbmc_project/pldm/nic";
++    map[ancestor][owner] = nicInterfaces;
++    map[ancestor + "/branch"][owner] = defaults;
++    map[ancestor + "/branch/endpoint"][owner] = defaults;
++    removeUnneededParents(ancestor + "/branch/endpoint/port1", owner, map);
++    ASSERT_EQ(map.size(), 1U);
++    EXPECT_EQ(map.at(ancestor).at(owner), nicInterfaces);
++}
++
++TEST(RemoveParents, LeavesRootUntouched)
++{
++    InterfaceMapType map;
++    map["/"][owner] = defaults;
++    map["/endpoint"][owner] = defaults;
++    removeUnneededParents("/endpoint/port1", owner, map);
++    EXPECT_FALSE(map.contains("/endpoint"));
++    EXPECT_EQ(map.at("/").at(owner), defaults);
++}
++
++TEST(RemoveParents, MissingOwnerDoesNotRemoveAnotherService)
++{
++    InterfaceMapType map;
++    map[parent][otherOwner] = defaults;
++    removeUnneededParents(removedChild, owner, map);
++    EXPECT_EQ(map.at(parent).at(otherOwner), defaults);
++}
++
++TEST(RemoveParents, MissingParentDoesNotChangeMap)
++{
++    InterfaceMapType map;
++    map["/unrelated"][owner] = nicInterfaces;
++    const auto before = map;
++    removeUnneededParents(removedChild, owner, map);
++    EXPECT_EQ(map, before);
++}
++
++TEST(RemoveParents, EmptyInterfaceSetKeepsExistingBehavior)
++{
++    InterfaceMapType map;
++    map[parent][owner] = {};
++    removeUnneededParents(removedChild, owner, map);
++    ASSERT_TRUE(map.contains(parent));
++    EXPECT_TRUE(map.at(parent).at(owner).empty());
++}

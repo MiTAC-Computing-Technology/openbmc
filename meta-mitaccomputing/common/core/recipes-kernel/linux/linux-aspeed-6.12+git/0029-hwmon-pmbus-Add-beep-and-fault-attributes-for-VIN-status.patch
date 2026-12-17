@@ -1,0 +1,74 @@
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Thu, 12 Nov 2026 10:00:00 +0800
+Subject: [PATCH] hwmon: pmbus: Add beep and fault attributes for VIN status bits.
+
+Expose PMBus STATUS_INPUT bits that have no matching limit register:
+
+  - beep_sbit: a single status bit (VIN_OFF, input lost) published as the
+    "inN_beep" attribute.
+  - fault_sbit: a mask of status bits (IIN_OC_FAULT, VIN_UV_FAULT,
+    VIN_OV_FAULT) published as one "inN_fault" attribute that reads 1 if
+    any of the bits is set.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ drivers/hwmon/pmbus/pmbus_core.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/drivers/hwmon/pmbus/pmbus_core.c b/drivers/hwmon/pmbus/pmbus_core.c
+index f1c02e1a1ef3e..f93e8fddb13b7 100644
+--- a/drivers/hwmon/pmbus/pmbus_core.c
++++ b/drivers/hwmon/pmbus/pmbus_core.c
+@@ -1519,6 +1519,8 @@ struct pmbus_sensor_attr {
+ 	u32 func;			/* sensor mask */
+ 	u32 sfunc;			/* sensor status mask */
+ 	int sreg;			/* status register */
++	u16 beep_sbit;			/* status bit exposed as "beep" attr */
++	u16 fault_sbit;			/* status bits exposed as "fault" attr */
+ 	const struct pmbus_limit_attr *limit;/* limit registers */
+ };
+ 
+@@ -1611,6 +1613,30 @@ static int pmbus_add_sensor_attrs_one(struct i2c_client *client,
+ 			if (ret)
+ 				return ret;
+ 		}
++		/*
++		 * Expose a status bit (e.g. VIN_OFF as input lost indication)
++		 * that has no matching limit register as a "beep" attribute.
++		 */
++		if (attr->beep_sbit && (info->func[page] & attr->sfunc)) {
++			ret = pmbus_add_boolean(data, name, "beep", index,
++						NULL, NULL,
++						page, attr->sreg,
++						attr->beep_sbit);
++			if (ret)
++				return ret;
++		}
++		/*
++		 * Expose a set of status bits as a single "fault" attribute,
++		 * which reads 1 if any of the bits is set.
++		 */
++		if (attr->fault_sbit && (info->func[page] & attr->sfunc)) {
++			ret = pmbus_add_boolean(data, name, "fault", index,
++						NULL, NULL,
++						page, attr->sreg,
++						attr->fault_sbit);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -1808,6 +1834,9 @@ static const struct pmbus_sensor_attr voltage_attributes[] = {
+ 		.sfunc = PMBUS_HAVE_STATUS_INPUT,
+ 		.sreg = PMBUS_STATUS_INPUT,
+ 		.gbit = PB_STATUS_VIN_UV,
++		.beep_sbit = PB_VOLTAGE_VIN_OFF,
++		.fault_sbit = PB_IIN_OC_FAULT | PB_VOLTAGE_UV_FAULT |
++			      PB_VOLTAGE_OV_FAULT,
+ 		.limit = vin_limit_attrs,
+ 		.nlimit = ARRAY_SIZE(vin_limit_attrs),
+ 	}, {
+-- 
+2.34.1
+

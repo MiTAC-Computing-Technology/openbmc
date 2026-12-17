@@ -1,0 +1,44 @@
+From 1a2556261cb3f8f8488d1b576d959cc8014ff8ea Mon Sep 17 00:00:00 2001
+From: Daniel Tsai <daniel.wc.tsai@mitaccomputing.com>
+Date: Fri, 30 Oct 2026 09:49:50 +0800
+Subject: [PATCH] Bind ifindex for VLAN interfaces created over D-Bus
+
+---
+ src/network_manager.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+Upstream-Status: Pending
+
+diff --git a/src/network_manager.cpp b/src/network_manager.cpp
+index 696bcf3..038aa7d 100644
+--- a/src/network_manager.cpp
++++ b/src/network_manager.cpp
+@@ -189,7 +189,24 @@ void Manager::createInterface(const AllIntfInfo& info, bool enabled)
+         auto it = interfaces.find(*info.intf.name);
+         if (it != interfaces.end())
+         {
+-            it->second->updateInfo(info.intf);
++            // Interfaces created over D-Bus (e.g. VLANs) are added to
++            // `interfaces` before the kernel assigns an index. Bind the index
++            // now so address/neighbor/gateway updates reach this object.
++            auto ptr = it->second.get();
++            ptr->updateInfo(info.intf);
++            interfacesByIdx.insert_or_assign(info.intf.idx, ptr);
++            for (const auto& [_, addr] : info.addrs)
++            {
++                ptr->addAddr(addr);
++            }
++            for (const auto& [_, neigh] : info.staticNeighs)
++            {
++                ptr->addStaticNeigh(neigh);
++            }
++            for (const auto& [_, staticGateway] : info.staticGateways)
++            {
++                ptr->addStaticGateway(staticGateway);
++            }
+             return;
+         }
+     }
+-- 
+2.43.0
+

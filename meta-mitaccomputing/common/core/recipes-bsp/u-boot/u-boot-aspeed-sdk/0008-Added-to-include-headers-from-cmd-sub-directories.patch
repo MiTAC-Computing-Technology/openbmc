@@ -1,0 +1,20 @@
+From 0e732a35fa7935ddc9e67921d9286614ea5961fd Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Thu, 1 Oct 2026 03:57:03 +0000
+Subject: [PATCH 1/1] Added to include headers from cmd sub-directories.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ board/aspeed/evb_ast2700/Makefile | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/board/aspeed/evb_ast2700/Makefile b/board/aspeed/evb_ast2700/Makefile
+index 0c29700f5a..38bc97a740 100644
+--- a/board/aspeed/evb_ast2700/Makefile
++++ b/board/aspeed/evb_ast2700/Makefile
+@@ -1 +1,2 @@
+ obj-y += evb_ast2700.o
++ccflags-y += -I$(srctree)/cmd
+-- 
+2.43.0
+

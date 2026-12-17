@@ -1,0 +1,51 @@
+{
+  "Exposes": [
+    {
+      "EntityId": 11,
+      "EntityInstance": 1,
+      "MaxValue": 127.0,
+      "MinValue": -128.0,
+      "Name": "SAS_$NetID_$EID_TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 105.0
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 100.0
+        },
+        {
+          "Direction": "less than",
+          "Name": "lower critical",
+          "Severity": 1,
+          "Value": 5.0
+        },
+        {
+          "Direction": "less than",
+          "Name": "lower non critical",
+          "Severity": 0,
+          "Value": 10.0
+        }
+      ],
+      "Type": "ExternalSensor",
+      "Units": "DegreesC"
+    }
+  ],
+  "Name": "Broadcom SAS Controller $NetID $EID",
+  "Probe": "xyz.openbmc_project.BRCM.SAS.FRU({'Manufacturer':'Broadcom'})",
+  "Type": "Board",
+  "xyz.openbmc_project.Inventory.Decorator.Asset": {
+    "Manufacturer": "$Manufacturer",
+    "Model": "$Model",
+    "PartNumber": "$PartNumber",
+    "SerialNumber": "$SerialNumber"
+  },
+  "xyz.openbmc_project.Inventory.Item.Chassis": {
+    "Type": "xyz.openbmc_project.Inventory.Item.Chassis.ChassisType.Module"
+  }
+}

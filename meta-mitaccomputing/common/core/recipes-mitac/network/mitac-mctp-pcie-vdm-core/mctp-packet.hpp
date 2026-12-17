@@ -15,6 +15,7 @@
 */
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <mctp.hpp>
 #include <boost/asio.hpp>
@@ -37,6 +38,18 @@ class MCTPPacketWrap {
         ssize_t reqSize;
         std::uint8_t* respData;
         ssize_t respSize;
+        // Send and receive timeout of doSendReceive in milliseconds. 1000 by
+        // default; SPDM raises it for responses that need signing.
+        std::uint32_t timeoutMs;
+        // Optional: tells an interim response (for example NVMe-MI status
+        // More Processing Required) from the final one. After the first
+        // interim response doSendReceive waits up to interimTimeoutMs more
+        // for the final response, which then replaces it in respData.
+        std::function<bool(const std::uint8_t* resp, ssize_t size)>
+            isInterimResponse;
+        std::uint32_t interimTimeoutMs;
+        // Out: interim responses received before the final one.
+        std::uint32_t interimResponses;
 };
 
 template <typename T>

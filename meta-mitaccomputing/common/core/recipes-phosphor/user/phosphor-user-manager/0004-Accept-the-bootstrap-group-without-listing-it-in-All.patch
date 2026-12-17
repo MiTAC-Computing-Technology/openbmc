@@ -1,0 +1,174 @@
+From a77edc67c16add8f54480495e19e58be84db9ab0 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Wed, 2 Dec 2026 00:54:01 -0500
+Subject: [PATCH] Accept the bootstrap group without listing it in AllGroups
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+
+Description:
+ - Redfish Host Interface credential bootstrapping (DSP0270 clause 9)
+   marks bootstrap accounts with the "bootstrap" group so that they can
+   be found and deleted on host or service reset.
+ - ipmid creates users with every group in AllGroups, so "bootstrap"
+   must not be listed there. Otherwise users added with ipmitool also
+   join the bootstrap group and get deleted on reset.
+ - Add "bootstrap" as a hidden group: CreateUser accepts it, the group
+   membership is restored after phosphor-user-manager restarts, but
+   AllGroups keeps the predefined groups only.
+ - A hidden group can only be set by CreateUser. Group updates keep it
+   (for example a Redfish AccountTypes change must not drop the mark and
+   leave the account out of the reset cleanup) and ignore adding it.
+   Nothing is thrown there because the property setters run this code
+   and sdbusplus does not catch generated errors in property callbacks.
+
+Reference:
+ - https://jira.navman.co.nz/jira/browse/MBMCS-282
+---
+ test/user_mgr_test.cpp | 29 ++++++++++++++++++++++++++
+ user_mgr.cpp           | 46 +++++++++++++++++++++++++++++++++++++++++-
+ users.cpp              |  4 +++-
+ 3 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/test/user_mgr_test.cpp b/test/user_mgr_test.cpp
+index 9dd799a..dec09a6 100644
+--- a/test/user_mgr_test.cpp
++++ b/test/user_mgr_test.cpp
+@@ -673,6 +673,7 @@ TEST_F(UserMgrInTest, ThrowForInvalidGroupsNoThrowWhenGroupIsValid)
+     EXPECT_NO_THROW(throwForInvalidGroups({"ssh"}));
+     EXPECT_NO_THROW(throwForInvalidGroups({"redfish"}));
+     EXPECT_NO_THROW(throwForInvalidGroups({"hostconsole"}));
++    EXPECT_NO_THROW(throwForInvalidGroups({"bootstrap"}));
+ }
+ 
+ TEST_F(UserMgrInTest, RenameUserOnSuccess)
+@@ -748,6 +749,34 @@ TEST_F(UserMgrInTest, UpdateGroupsAndPrivOnSuccess)
+     EXPECT_NO_THROW(UserMgr::deleteUser(username));
+ }
+ 
++TEST_F(UserMgrInTest, UpdateGroupsAndPrivKeepsHiddenGroup)
++{
++    std::string username = "user001";
++    EXPECT_NO_THROW(UserMgr::createUser(username, {"bootstrap", "redfish"},
++                                        "priv-admin", true));
++    EXPECT_NO_THROW(updateGroupsAndPriv(username, {"redfish"}, "priv-user"));
++    UserInfoMap userInfo = getUserInfo(username);
++    EXPECT_EQ(std::get<Privilege>(userInfo["UserPrivilege"]), "priv-user");
++    EXPECT_THAT(std::get<GroupList>(userInfo["UserGroups"]),
++                testing::ElementsAre("bootstrap", "redfish"));
++    EXPECT_NO_THROW(UserMgr::deleteUser(username));
++}
++
++TEST_F(UserMgrInTest, UpdateGroupsAndPrivIgnoresAddedHiddenGroup)
++{
++    std::string username = "user001";
++    EXPECT_NO_THROW(
++        UserMgr::createUser(username, {"redfish"}, "priv-user", true));
++    EXPECT_NO_THROW(
++        updateGroupsAndPriv(username, {"bootstrap", "redfish"}, "priv-user"));
++    EXPECT_NO_THROW(updateGroupsAndPriv(
++        username, {"bootstrap", "bootstrap", "redfish"}, "priv-user"));
++    UserInfoMap userInfo = getUserInfo(username);
++    EXPECT_THAT(std::get<GroupList>(userInfo["UserGroups"]),
++                testing::ElementsAre("redfish"));
++    EXPECT_NO_THROW(UserMgr::deleteUser(username));
++}
++
+ TEST_F(UserMgrInTest,
+        UpdateGroupsAndPrivThrowsInternalFailureIfExecuteUserModifyFail)
+ {
+diff --git a/user_mgr.cpp b/user_mgr.cpp
+index 5d5f74d..b5b9901 100644
+--- a/user_mgr.cpp
++++ b/user_mgr.cpp
+@@ -112,6 +112,18 @@ constexpr auto mfaConfPath = "/var/lib/usr_mgr.conf";
+ constexpr std::array<const char*, 4> predefinedGroups = {
+     "redfish", "ipmi", "ssh", "hostconsole"};
+ 
++// Groups that can be assigned to users but are not listed in AllGroups, so
++// that clients which create users with every group in AllGroups (e.g. ipmid)
++// do not pick them up. "bootstrap" marks the Redfish Host Interface
++// credential bootstrapping accounts (DSP0270 clause 9).
++constexpr std::array<const char*, 1> hiddenGroups = {"bootstrap"};
++
++bool isHiddenGroup(const std::string& groupName)
++{
++    return std::find(hiddenGroups.begin(), hiddenGroups.end(), groupName) !=
++           hiddenGroups.end();
++}
++
+ // These prefixes are for Dynamic Redfish authorization. See
+ // https://github.com/openbmc/docs/blob/master/designs/redfish-authorization.md
+ 
+@@ -324,7 +336,8 @@ void UserMgr::throwForInvalidGroups(const std::vector<std::string>& groupNames)
+     for (auto& group : groupNames)
+     {
+         if (std::find(groupsMgr.begin(), groupsMgr.end(), group) ==
+-            groupsMgr.end())
++                groupsMgr.end() &&
++            !isHiddenGroup(group))
+         {
+             lg2::error("Invalid Group Name '{GROUPNAME}'", "GROUPNAME", group);
+             elog<InvalidArgument>(Argument::ARGUMENT_NAME("GroupName"),
+@@ -543,6 +556,33 @@ void UserMgr::updateGroupsAndPriv(const std::string& userName,
+     throwForUserDoesNotExist(userName);
+     const std::vector<std::string>& oldGroupNames =
+         usersList[userName].get()->userGroups();
++    // Hidden groups are only set by CreateUser: keep them on update (e.g. a
++    // Redfish AccountTypes change) and ignore an attempt to add one later.
++    // Do not throw here: this also runs from property setters, where
++    // sdbusplus does not catch generated errors and the service would abort.
++    // Drop duplicates first so that a repeated hidden group cannot slip
++    // through.
++    std::sort(groupNames.begin(), groupNames.end());
++    groupNames.erase(std::unique(groupNames.begin(), groupNames.end()),
++                     groupNames.end());
++    for (const char* grp : hiddenGroups)
++    {
++        bool had = std::find(oldGroupNames.begin(), oldGroupNames.end(),
++                             grp) != oldGroupNames.end();
++        auto wanted = std::find(groupNames.begin(), groupNames.end(), grp);
++        if (wanted != groupNames.end() && !had)
++        {
++            lg2::warning("Group '{GROUP}' can only be set on user creation, "
++                         "ignored for user '{USERNAME}'",
++                         "GROUP", grp, "USERNAME", userName);
++            groupNames.erase(wanted);
++        }
++        else if (wanted == groupNames.end() && had)
++        {
++            groupNames.emplace_back(grp);
++        }
++    }
++    std::sort(groupNames.begin(), groupNames.end());
+     std::vector<std::string> groupDiff;
+     // Note: already dealing with sorted group lists.
+     std::set_symmetric_difference(oldGroupNames.begin(), oldGroupNames.end(),
+@@ -1473,6 +1513,10 @@ void UserMgr::initUserObjects(void)
+                 groupLists.emplace(grp, grpUsersList);
+             }
+         }
++        for (const char* grp : hiddenGroups)
++        {
++            groupLists.emplace(grp, getUsersInGroup(grp));
++        }
+         for (auto& grp : privMgr)
+         {
+             std::vector<std::string> grpUsersList = getUsersInGroup(grp);
+diff --git a/users.cpp b/users.cpp
+index 9008008..3c52f06 100644
+--- a/users.cpp
++++ b/users.cpp
+@@ -136,7 +136,9 @@ std::vector<std::string> Users::userGroups(std::vector<std::string> value)
+     }
+     std::sort(value.begin(), value.end());
+     manager.updateGroupsAndPriv(userName, value, UsersIface::userPrivilege());
+-    return UsersIface::userGroups(value);
++    // The manager has already set the groups it applied, which may keep
++    // hidden groups that are not in value.
++    return UsersIface::userGroups();
+ }
+ 
+ /** @brief list user groups
+-- 
+2.34.1
+

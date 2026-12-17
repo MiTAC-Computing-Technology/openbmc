@@ -1,0 +1,36 @@
+From c04650da1347b36a7d26a407f34551b882e3da7a Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Tue, 1 Dec 2026 20:34:17 -0500
+Subject: [PATCH] Support persisting tuple and string properties
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+
+Description:
+ - Include the cereal tuple and string serializers in the generated
+   settings manager so that settings with
+   xyz.openbmc_project.Association.Definitions (a(sss)) can be persisted.
+ - Needed by the Redfish Host Interface credential bootstrapping setting
+   /xyz/openbmc_project/control/host_interface/usb0/credential_bootstrapping.
+
+Reference:
+ - https://jira.navman.co.nz/jira/browse/MBMCS-282
+---
+ settings_manager.mako.hpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/settings_manager.mako.hpp b/settings_manager.mako.hpp
+index 5d07b49..a01c250 100644
+--- a/settings_manager.mako.hpp
++++ b/settings_manager.mako.hpp
+@@ -49,6 +49,8 @@ def get_default_value(object, interface, prop):
+     % endfor
+ % endfor
+ #include <cereal/archives/json.hpp>
++#include <cereal/types/string.hpp>
++#include <cereal/types/tuple.hpp>
+ #include <cereal/types/vector.hpp>
+ #include <fstream>
+ #include <utility>
+-- 
+2.34.1
+

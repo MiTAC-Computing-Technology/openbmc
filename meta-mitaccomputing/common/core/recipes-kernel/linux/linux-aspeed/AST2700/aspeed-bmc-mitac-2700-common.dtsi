@@ -64,9 +64,9 @@
 	status = "okay";
 };
 
-&lpc0_snoop {
-	status = "okay";
-	snoop-ports = <0x80>, <0x81>;
+&lpc0_pcc {
+    pcc-ports = <0x80>;
+    status = "okay";
 };
 
 &lpc0_uart_routing {

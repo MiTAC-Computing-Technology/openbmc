@@ -1,0 +1,263 @@
+From efb4c6c4f24a08084d6111c53c856f9d9e50da5d Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Fri, 18 Sep 2026 00:51:15 +0000
+Subject: [PATCH] hwmon-temp: add PEX89000 and harden MuxChannel resolution
+
+Add the pex89000 hwmon driver to HwmonTempSensor's I2C device type map.
+
+Also make MuxChannel-only configurations safe. The existing implementation
+dereferences the missing Bus property and only reads one level of a mux
+symlink. Validate all configuration fields and canonicalize the channel path
+so nested mux symlink chains resolve to the final /dev/i2c-N device.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/DeviceMgmt.cpp               | 107 +++++++++++++++++++------------
+ src/DeviceMgmt.hpp               |   3 +-
+ src/hwmon-temp/HwmonTempMain.cpp |  32 +++++++--
+ 3 files changed, 92 insertions(+), 50 deletions(-)
+
+diff --git a/src/DeviceMgmt.cpp b/src/DeviceMgmt.cpp
+index 464c6e6..b0fa7a9 100644
+--- a/src/DeviceMgmt.cpp
++++ b/src/DeviceMgmt.cpp
+@@ -19,13 +19,12 @@
+ #include <iostream>
+ 
+ std::optional<I2CDeviceParams> getI2CDeviceParams(
+-    const I2CDeviceTypeMap& dtmap, const SensorBaseConfigMap& cfg, const int logicalBusNumberFromMux)
++    const I2CDeviceTypeMap& dtmap, const SensorBaseConfigMap& cfg,
++    int logicalBusNumberFromMux)
+ {
+     auto findType = cfg.find("Type");
+     auto findBus = cfg.find("Bus");
+     auto findAddr = cfg.find("Address");
+-    uint64_t bus = 0;
+-    uint64_t addr = 0;
+ 
+     if (findType == cfg.end() || findAddr == cfg.end())
+     {
+@@ -33,24 +32,39 @@ std::optional<I2CDeviceParams> getI2CDeviceParams(
+     }
+ 
+     const std::string* type = std::get_if<std::string>(&findType->second);
++    const uint64_t* addr = std::get_if<uint64_t>(&findAddr->second);
++    if (type == nullptr || addr == nullptr)
++    {
++        return std::nullopt;
++    }
+ 
+-    auto findDevType = dtmap.find(type->c_str());
++    auto findDevType = dtmap.find(*type);
+     if (findDevType == dtmap.end())
+     {
+         return std::nullopt;
+     }
+ 
+-    addr = static_cast<uint64_t> (*std::get_if<uint64_t>(&findAddr->second));
+-
+-    if (logicalBusNumberFromMux > 0)
++    uint64_t bus;
++    if (logicalBusNumberFromMux >= 0)
+     {
+-        bus = logicalBusNumberFromMux;
++        bus = static_cast<uint64_t>(logicalBusNumberFromMux);
+     }
+     else
+     {
+-        bus = *std::get_if<uint64_t>(&findBus->second);
++        if (findBus == cfg.end())
++        {
++            return std::nullopt;
++        }
++        const uint64_t* configuredBus =
++            std::get_if<uint64_t>(&findBus->second);
++        if (configuredBus == nullptr)
++        {
++            return std::nullopt;
++        }
++        bus = *configuredBus;
+     }
+-    return I2CDeviceParams(findDevType->second, bus, addr);
++
++    return I2CDeviceParams(findDevType->second, bus, *addr);
+ }
+ 
+ static std::filesystem::path i2cBusPath(uint64_t bus)
+@@ -170,46 +184,57 @@ int I2CDevice::destroy() const
+     return 0;
+ }
+ 
+-I2CMuxDev::I2CMuxDev(std::string muxName):_muxName(muxName) {
+-
+-}
++I2CMuxDev::I2CMuxDev(std::string muxName) : _muxName(muxName) {}
+ 
+-I2CMuxDev::~I2CMuxDev() {
++int I2CMuxDev::resolveBusNum(const std::string& channelName,
++                            uint64_t& busNum) const
++{
++    const std::filesystem::path symlinkPath =
++        std::filesystem::path("/dev/i2c-mux") / _muxName / channelName;
++    std::error_code ec;
++    if (!std::filesystem::is_symlink(symlinkPath, ec) || ec)
++    {
++        lg2::error("Invalid I2C mux channel symlink '{PATH}'", "PATH",
++                   symlinkPath);
++        return -1;
++    }
+ 
+-}
++    const std::filesystem::path target =
++        std::filesystem::canonical(symlinkPath, ec);
++    if (ec)
++    {
++        lg2::error("Unable to resolve I2C mux channel '{PATH}': '{ERROR}'",
++                   "PATH", symlinkPath, "ERROR", ec.message());
++        return -1;
++    }
+ 
+-int I2CMuxDev::resolveBusNum(const std::string channelName, uint64_t& busNum) {
+-    const std::string I2cMuxDevPath = "/dev/i2c-mux/";
+-    const std::string symlink_path = I2cMuxDevPath + _muxName + "/" + channelName;
+-    if (std::filesystem::is_symlink(symlink_path))
++    const std::string devName = target.filename().string();
++    const std::string prefix = "i2c-";
++    if (!devName.starts_with(prefix))
+     {
+-        const std::filesystem::path target = std::filesystem::read_symlink(symlink_path);
+-        const std::string i2cDevName = target.filename().string();
+-        const std::string I2cDevPrefix = "i2c-";
+-        size_t anchor = i2cDevName.find(I2cDevPrefix);
+-        if (anchor == std::string::npos)
+-            return -1;
++        lg2::error(
++            "I2C mux channel '{PATH}' resolves to invalid target '{TARGET}'",
++            "PATH", symlinkPath, "TARGET", target);
++        return -1;
++    }
+ 
+-        const std::string busNumStr = i2cDevName.substr(anchor + I2cDevPrefix.length());
+-        try
+-        {
+-            busNum = std::stoull(busNumStr);
+-            return 0;
+-        }
+-        catch (const std::out_of_range& oor)
+-        {
+-            lg2::error("Error: Value out of range for uint64_t: '{PATH}'", "PATH", target);
+-            return -1;
+-        }
+-        catch (const std::invalid_argument& ia)
++    const std::string busNumStr = devName.substr(prefix.size());
++    try
++    {
++        size_t parsed = 0;
++        busNum = std::stoull(busNumStr, &parsed);
++        if (parsed != busNumStr.size())
+         {
+-            lg2::error("Error: Invalid argument (non-numeric characters): '{PATH}'", "PATH", target);
+-            return -1;
++            throw std::invalid_argument("trailing characters");
+         }
+     }
+-    else
++    catch (const std::exception& e)
+     {
+-        lg2::error("Invalid symbolic link '{PATH}'", "PATH", symlink_path);
++        lg2::error(
++            "Invalid bus number in I2C mux target '{TARGET}': '{ERROR}'",
++            "TARGET", target, "ERROR", e.what());
+         return -1;
+     }
++
++    return 0;
+ }
+diff --git a/src/DeviceMgmt.hpp b/src/DeviceMgmt.hpp
+index dd4eedc..beee658 100644
+--- a/src/DeviceMgmt.hpp
++++ b/src/DeviceMgmt.hpp
+@@ -72,8 +72,7 @@ class I2CMuxDev
+ {
+   public:
+     explicit I2CMuxDev(std::string muxName);
+-    ~I2CMuxDev();
+-    int resolveBusNum(const std::string channelName, uint64_t& busNum);
++    int resolveBusNum(const std::string& channelName, uint64_t& busNum) const;
+ 
+   private:
+     std::string _muxName;
+diff --git a/src/hwmon-temp/HwmonTempMain.cpp b/src/hwmon-temp/HwmonTempMain.cpp
+index 55bcc2a..01f054c 100644
+--- a/src/hwmon-temp/HwmonTempMain.cpp
++++ b/src/hwmon-temp/HwmonTempMain.cpp
+@@ -81,6 +81,7 @@ static const I2CDeviceTypeMap sensorTypes{
+     {"MCP9600", I2CDeviceType{"mcp9600", false}},
+     {"NCT6779", I2CDeviceType{"nct6779", true}},
+     {"NCT7802", I2CDeviceType{"nct7802", true}},
++    {"PEX89000", I2CDeviceType{"pex89000", true}},
+     {"PT5161L", I2CDeviceType{"pt5161l", true}},
+     {"SBTSI", I2CDeviceType{"sbtsi", true}},
+     {"SI7020", I2CDeviceType{"si7020", false}},
+@@ -229,14 +230,16 @@ static SensorConfigMap buildSensorConfigMap(
+             }
+             addr = std::get<uint64_t>(addrCfg->second);
+ 
+-            if (std::get_if<uint64_t>(&busCfg->second) != nullptr)
++            if (busCfg != cfg.end())
+             {
+-                if (std::get_if<uint64_t>(&addrCfg->second) == nullptr)
++                const uint64_t* configuredBus =
++                    std::get_if<uint64_t>(&busCfg->second);
++                if (configuredBus == nullptr)
+                 {
+                     lg2::error("'{PATH}' Bus invalid", "PATH", path.str);
+                     continue;
+                 }
+-                busNum = std::get<uint64_t>(busCfg->second);
++                busNum = *configuredBus;
+             }
+             else
+             {
+@@ -248,19 +251,34 @@ static SensorConfigMap buildSensorConfigMap(
+                         "PATH", path.str);
+                     continue;
+                 }
+-                uint64_t logicBusNum;
+                 auto findMuxName = muxChCfg->second.find("MuxName");
+                 auto findChName = muxChCfg->second.find("ChannelName");
++                if (findMuxName == muxChCfg->second.end() ||
++                    findChName == muxChCfg->second.end())
++                {
++                    lg2::error("'{PATH}': MuxChannel is incomplete", "PATH",
++                               path.str);
++                    continue;
++                }
++                const std::string* muxName =
++                    std::get_if<std::string>(&findMuxName->second);
++                const std::string* channelName =
++                    std::get_if<std::string>(&findChName->second);
++                if (muxName == nullptr || channelName == nullptr)
++                {
++                    lg2::error("'{PATH}': MuxChannel is invalid", "PATH",
++                               path.str);
++                    continue;
++                }
+ 
+-                I2CMuxDev muxDev(std::get<std::string>(findMuxName->second));
+-                if (muxDev.resolveBusNum(std::get<std::string>(findChName->second), logicBusNum) < 0)
++                I2CMuxDev muxDev(*muxName);
++                if (muxDev.resolveBusNum(*channelName, busNum) < 0)
+                 {
+                     lg2::error(
+                         "'{PATH}': Unable to resolve bus number.",
+                         "PATH", path.str);
+                     continue;
+                 }
+-                busNum = logicBusNum;
+             }
+ 
+             std::vector<std::string> hwmonNames;
+-- 
+2.34.1
+

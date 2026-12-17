@@ -1,5 +1,10 @@
 require conf/machine/include/mitac-linux.inc
 require conf/machine/include/miobmc-flash-size.inc
+require conf/machine/include/mitac-sign.inc
+require conf/machine/include/mitac-product.inc
+
+# NDA bmcweb meson.build requires Boost >= 1.88.0 (poky ships 1.87.0).
+PREFERRED_VERSION_boost = "1.88.0"
 
 ######################
 # Feature Management #
@@ -22,12 +27,12 @@ DISTRO_FEATURES:append = " ldap"
 ####################
 
 # OBMC Phosphor
-IMAGE_INSTALL:append = "phosphor-led-sysfs elfutils phosphor-inventory-manager biosconfig-manager "
+IMAGE_INSTALL:append = "phosphor-led-sysfs elfutils phosphor-inventory-manager biosconfig-manager phosphor-dbus-monitor "
 # Mitac Common
-IMAGE_INSTALL:append = "mitac-common-functions plat-svc id-button early-vga mitac-dcm-telemetry infineon-vr-util "
+IMAGE_INSTALL:append = "mitac-common-functions plat-svc id-button early-vga mitac-dcm-telemetry infineon-vr-util set-post-code-led "
 IMAGE_INSTALL:append = "mitac-mctp-pcie-vdm-core mitac-mctp-pcie-vdm-drivers "
 # MCTP
-IMAGE_INSTALL:append = "mctp libmctp i3c-tools libnvme "
+IMAGE_INSTALL:append = "mctp libmctp i3c-tools libnvme pldm-mctp-nic "
 # The use of pmci-launcher and mctpd are legacy approach and is going to be replaced by mctp.
 IMAGE_INSTALL:append = " ${@bb.utils.contains("DISTRO_FEATURES", "intel-legacy-mctp-pcie", " pmci-launcher mctpd libmctp-intel-test ", "", d)}"
 # Networking

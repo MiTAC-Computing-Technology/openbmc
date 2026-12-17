@@ -1,0 +1,43 @@
+{
+  "ConfigurationParent": "/xyz/openbmc_project/inventory/system/board/Broadcom_SAS_Controller_$NetID_$EID",
+  "Exposes": [
+    {
+      "EntityId": 11,
+      "EntityInstance": "$TemperatureEntityInstance",
+      "MaxValue": 127.0,
+      "MinValue": -128.0,
+      "Name": "HDD_$NetID_$EID_Port_$Port_Slot_$Slot_TEMP_C",
+      "Thresholds": [
+        {
+          "Direction": "greater than",
+          "Name": "upper critical",
+          "Severity": 1,
+          "Value": 60.0
+        },
+        {
+          "Direction": "greater than",
+          "Name": "upper non critical",
+          "Severity": 0,
+          "Value": 55.0
+        },
+        {
+          "Direction": "less than",
+          "Name": "lower critical",
+          "Severity": 1,
+          "Value": 5.0
+        },
+        {
+          "Direction": "less than",
+          "Name": "lower non critical",
+          "Severity": 0,
+          "Value": 10.0
+        }
+      ],
+      "Type": "ExternalSensor",
+      "Units": "DegreesC"
+    }
+  ],
+  "Name": "Broadcom SAS Controller $NetID $EID Drive Port $Port Slot $Slot Sensor Configuration",
+  "Probe": "xyz.openbmc_project.BRCM.SAS.Drive.Configuration({'Manufacturer':'Broadcom'})",
+  "Type": "Board"
+}

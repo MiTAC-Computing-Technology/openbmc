@@ -1,0 +1,84 @@
+From: Justin Kuo <justin.kuo@mitaccomputing.com>
+Date: Thu, 29 Oct 2026 10:00:00 +0800
+Subject: [PATCH] Log configuration-only records to journal only
+
+Records with ConfigurationParent only publish Exposes under an existing
+inventory item and carry no Asset data, so their Inventory Added/Removed
+Redfish log entries show an Unknown board and serial number. Keep the journal
+entries but omit the Redfish message ID and arguments for these records.
+
+Add isConfigurationOnly() and use it for both the logging and the
+ConfigurationParent handling in postToDbus. Other records are unchanged.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+diff --git a/src/entity_manager/entity_manager.cpp b/src/entity_manager/entity_manager.cpp
+index f8ab4f9..0702496 100644
+--- a/src/entity_manager/entity_manager.cpp
++++ b/src/entity_manager/entity_manager.cpp
+@@ -192,11 +192,12 @@ void postToDbus(const nlohmann::json& newConfiguration,
+         // Configuration-only records contribute Exposes to an existing
+         // inventory parent. Keep record ownership separate for removal, but
+         // do not create or modify the parent's inventory interfaces.
+-        auto configParent = boardValues.find("ConfigurationParent");
+-        const bool publishInventory = configParent == boardValues.end();
++        const bool publishInventory = !isConfigurationOnly(boardValues);
+         if (!publishInventory)
+         {
+-            const auto* parent = configParent->get_ptr<const std::string*>();
++            const auto* parent =
++                boardValues.at("ConfigurationParent")
++                    .get_ptr<const std::string*>();
+             static const std::regex inventoryPathRegex(
+                 "^/xyz/openbmc_project/inventory/system(/[A-Za-z0-9_]+)+$");
+             if (parent == nullptr ||
+diff --git a/src/entity_manager/entity_manager.hpp b/src/entity_manager/entity_manager.hpp
+index ccd106e..fefc22b 100644
+--- a/src/entity_manager/entity_manager.hpp
++++ b/src/entity_manager/entity_manager.hpp
+@@ -27,6 +27,13 @@
+ 
+ #include <string>
+ 
++// Records with ConfigurationParent only publish Exposes under an existing
++// inventory item; they are not inventory items themselves.
++inline bool isConfigurationOnly(const nlohmann::json& record)
++{
++    return record.find("ConfigurationParent") != record.end();
++}
++
+ inline void logDeviceAdded(const nlohmann::json& record)
+ {
+     if (!deviceHasLogging(record))
+@@ -74,6 +81,16 @@ inline void logDeviceAdded(const nlohmann::json& record)
+         name = findName->get<std::string>();
+     }
+ 
++    if (isConfigurationOnly(record))
++    {
++        // Configuration-only records have no Asset data, so a Redfish log
++        // entry would only show Unknown. Keep the journal entry only.
++        sd_journal_send("MESSAGE=Inventory Added: %s", name.c_str(),
++                        "PRIORITY=%i", LOG_INFO, "NAME=%s", name.c_str(),
++                        NULL);
++        return;
++    }
++
+     sd_journal_send("MESSAGE=Inventory Added: %s", name.c_str(), "PRIORITY=%i",
+                     LOG_INFO, "REDFISH_MESSAGE_ID=%s",
+                     "OpenBMC.0.1.InventoryAdded",
+@@ -128,6 +145,14 @@ inline void logDeviceRemoved(const nlohmann::json& record)
+         name = findName->get<std::string>();
+     }
+ 
++    if (isConfigurationOnly(record))
++    {
++        sd_journal_send("MESSAGE=Inventory Removed: %s", name.c_str(),
++                        "PRIORITY=%i", LOG_INFO, "NAME=%s", name.c_str(),
++                        NULL);
++        return;
++    }
++
+     sd_journal_send("MESSAGE=Inventory Removed: %s", name.c_str(),
+                     "PRIORITY=%i", LOG_INFO, "REDFISH_MESSAGE_ID=%s",
+                     "OpenBMC.0.1.InventoryRemoved",

@@ -1,0 +1,63 @@
+From dffa424d7e0444cbf00c98e8e10fdc8e21cfc66a Mon Sep 17 00:00:00 2001
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Mon, 2 Nov 2026 11:22:41 +0800
+Subject: [PATCH] State: Decorator: add EventState and Health interfaces
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ .../State/Decorator/EventState.interface.yaml | 12 ++++++++++
+ .../State/Decorator/Health.interface.yaml     | 23 +++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+ create mode 100644 yaml/xyz/openbmc_project/State/Decorator/EventState.interface.yaml
+ create mode 100644 yaml/xyz/openbmc_project/State/Decorator/Health.interface.yaml
+
+diff --git a/yaml/xyz/openbmc_project/State/Decorator/EventState.interface.yaml b/yaml/xyz/openbmc_project/State/Decorator/EventState.interface.yaml
+new file mode 100644
+index 0000000..8aa2e38
+--- /dev/null
++++ b/yaml/xyz/openbmc_project/State/Decorator/EventState.interface.yaml
+@@ -0,0 +1,12 @@
++description: >
++    Implement to describe the state of a single event. One object is
++    published per event, so the object path identifies the event and the
++    Asserted property tells whether it is currently asserted. An event that
++    is not supported by its source is not published at all.
++
++properties:
++    - name: Asserted
++      type: boolean
++      default: false
++      description: >
++          The event is asserted or not.
+diff --git a/yaml/xyz/openbmc_project/State/Decorator/Health.interface.yaml b/yaml/xyz/openbmc_project/State/Decorator/Health.interface.yaml
+new file mode 100644
+index 0000000..3477e1f
+--- /dev/null
++++ b/yaml/xyz/openbmc_project/State/Decorator/Health.interface.yaml
+@@ -0,0 +1,23 @@
++description: >
++    Implement to indicate the health status of the object
++properties:
++    - name: Health
++      type: enum[self.HealthState]
++      default: OK
++      description: >
++          The current health status of the object.
++
++enumerations:
++    - name: HealthState
++      description: >
++          Health state enum.
++      values:
++          - name: OK
++            description: >
++                The state of the object is OK.
++          - name: Warning
++            description: >
++                The state of the object is Warning.
++          - name: Critical
++            description: >
++                The state of the object is Critical.
+-- 
+2.45.2
+

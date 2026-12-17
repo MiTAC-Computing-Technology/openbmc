@@ -1,0 +1,40 @@
+From 541274f2c72c9a609e3242d0f15a7a1b9d9fa910 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Wed, 7 Oct 2026 10:00:00 +0800
+Subject: [PATCH] Allow property templates for ExternalSensor EntityInstance
+
+Per-port ExternalSensor templates obtain their numeric EntityInstance from
+the probed D-Bus object. Exact property substitution already preserves the
+numeric type at runtime. Allow only a complete $Property token alongside
+the existing numeric schema, without relaxing other sensor types.
+
+Upstream-Status: Pending
+Signed-off-by: Allen Lin <mingchih.lin@mitaccomputing.com>
+---
+ schemas/legacy.json | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -469,9 +469,17 @@
+                     "$ref": "#/$defs/Types/EntityId"
+                 },
+                 "EntityInstance": {
+-                    "$ref": "#/$defs/Types/EntityInstance"
++                    "anyOf": [
++                        {
++                            "$ref": "#/$defs/Types/EntityInstance"
++                        },
++                        {
++                            "type": "string",
++                            "pattern": "^\\$[A-Za-z_][A-Za-z0-9_]*$"
++                        }
++                    ]
+                 },
+                 "Type": {
+                     "type": "string",
+                     "const": "ExternalSensor"
+                 }
+-- 
+2.43.0

@@ -1,0 +1,3 @@
+# netipmid selects the VLAN interface of its channel only when it starts.
+# Defer the work to a systemd oneshot service; udev RUN must return quickly.
+ACTION=="add|remove", SUBSYSTEM=="net", KERNEL=="eth[0-9]*.[0-9]*", RUN+="@SYSTEMCTL@ --no-block start phosphor-ipmi-net-vlan-restart@$env{ACTION}:%k.service"

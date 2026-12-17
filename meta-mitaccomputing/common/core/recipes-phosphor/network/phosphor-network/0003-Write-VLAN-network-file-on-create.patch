@@ -1,0 +1,42 @@
+From 3f48cfb80fb6fbc827e1e34dce78573da9e1ea40 Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Wed, 14 Oct 2026 10:00:24 -0400
+Subject: [PATCH] Write VLAN network file on create
+
+createVLAN() only writes the .netdev file of the new VLAN and the .network
+file of its parent. The VLAN's own .network file is written later only when
+one of its properties changes.
+
+The VLAN object is created with default settings (DHCP4/DHCP6/IPv6AcceptRA
+enabled). When the caller then applies values equal to those defaults, as
+ipmid does after a factory reset ("ipmitool lan set <ch> vlan id <n>"), no
+setter writes the file. systemd-networkd then leaves the VLAN link
+unmanaged: it stays down without an address, and IPMI over LAN on that VLAN
+is unreachable.
+
+Write the VLAN's .network file as soon as the object is created.
+
+Upstream-Status: Pending
+---
+ src/ethernet_interface.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/ethernet_interface.cpp b/src/ethernet_interface.cpp
+index b04bc2d..cd30992 100644
+--- a/src/ethernet_interface.cpp
++++ b/src/ethernet_interface.cpp
+@@ -706,6 +706,11 @@ ObjectPath EthernetInterface::createVLAN(uint16_t id)
+         bus, manager, info, objRoot, config::Parser(), nicEnabled());
+     ObjectPath ret = vlanIntf->objPath;
+ 
++    // Write the network file for the vlan interface now. Otherwise it is only
++    // written when a property changes, and a VLAN whose settings match the
++    // defaults is left unmanaged by systemd-networkd (link down, no address).
++    vlanIntf->writeConfigurationFile();
++
+     manager.get().interfaces.emplace(intfName, std::move(vlanIntf));
+ 
+     // write the device file for the vlan interface.
+-- 
+2.34.1
+

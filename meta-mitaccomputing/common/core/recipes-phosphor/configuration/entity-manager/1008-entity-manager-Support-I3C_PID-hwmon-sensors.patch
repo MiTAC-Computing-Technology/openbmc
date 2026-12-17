@@ -1,0 +1,84 @@
+From b0fe936a9b1ca0259f06134ebc752ef5e1b84e12 Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Mon, 19 Oct 2026 03:24:19 +0000
+Subject: [PATCH 1/1] entity-manager: Support I3C_PID hwmon sensors.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ schemas/exposes_record.json |  3 +++
+ schemas/legacy.json         | 45 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+)
+
+diff --git a/schemas/exposes_record.json b/schemas/exposes_record.json
+index ffee2da..ac49ee7 100644
+--- a/schemas/exposes_record.json
++++ b/schemas/exposes_record.json
+@@ -54,6 +54,9 @@
+                 {
+                     "$ref": "legacy.json#/$defs/I2CFan"
+                 },
++                {
++                    "$ref": "legacy.json#/$defs/I3C_PID"
++                },
+                 {
+                     "$ref": "legacy.json#/$defs/NuvotonFan"
+                 },
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+index aefca95..71bf126 100644
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -230,6 +230,51 @@
+             "required": ["Name", "Type"],
+             "type": "object"
+         },
++        "I3C_PID": {
++            "type": "object",
++            "properties": {
++                "Name": {
++                    "type": "string"
++                },
++                "Type": {
++                    "const": "I3C_PID"
++                },
++                "Bus": {
++                    "type": "integer",
++                    "minimum": 0,
++                    "description": "I3C bus number, matches the '<bus>' prefix of /sys/bus/i3c/devices/<bus>-<pid>."
++                },
++                "Pid": {
++                    "type": "array",
++                    "minItems": 1,
++                    "uniqueItems": true,
++                    "items": {
++                        "type": "string",
++                        "pattern": "^0x[0-9a-fA-F]+$"
++                    },
++                    "description": "Whitelist of I3C PIDs (hex strings) this record applies to."
++                },
++                "PollRate": {
++                    "type": "number",
++                    "exclusiveMinimum": 0,
++                    "description": "Polling interval in seconds."
++                },
++                "PowerState": {
++                    "enum": ["On", "BiosPost", "Always", "ChassisOn"]
++                },
++                "Thresholds": {
++                    "$ref": "#/$defs/Types/Thresholds"
++                }
++            },
++            "patternProperties": {
++                "^(temp|power|curr|in|fan)[0-9]+_Name$": {
++                    "type": "string",
++                    "description": "Name of the sensor created from hwmon <label>_input."
++                }
++            },
++            "required": ["Name", "Type", "Bus", "Pid"],
++            "additionalProperties": false
++        },
+         "NuvotonFan": {
+             "additionalProperties": false,
+             "properties": {
+-- 
+2.43.0
+

@@ -1,0 +1,37 @@
+From 9364bacdfbcf7dec836e36102c50d5b152f8a956 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Tue, 15 Sep 2026 01:58:00 +0000
+Subject: [PATCH] [impv] Add FRB-2 event logs for FRB-2 timeout
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+
+Summary:
+ - Add an FRB-2 event log when the FRB-2 timeout is triggered.
+
+Reference:
+ - https://jira.navman.co.nz/jira/browse/BTS-52891
+---
+ include/watchdog_event_monitor.hpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/include/watchdog_event_monitor.hpp b/include/watchdog_event_monitor.hpp
+index bfd7209..dba6142 100644
+--- a/include/watchdog_event_monitor.hpp
++++ b/include/watchdog_event_monitor.hpp
+@@ -235,6 +235,13 @@ inline static void sendWatchdogEventLog(
+             selBMCGenID, "REDFISH_MESSAGE_ID=%s", redfishMessageID.c_str(),
+             "REDFISH_MESSAGE_ARGS=%s", eventMessageArgs.c_str(), NULL);
+ 
++        if (currentTimerUse == "BIOSFRB2")
++        {
++            sd_journal_send("MESSAGE=BIOS FRB-2 timer timeout.",
++                            "REDFISH_MESSAGE_ID=MiOBMC.0.1.BiosFRB2Timeout",
++                            NULL);
++        }
++
+         if (eventData[0] ==
+             static_cast<uint8_t>(watchdogEventOffsets::powerDown))
+         {
+-- 
+2.43.0
+

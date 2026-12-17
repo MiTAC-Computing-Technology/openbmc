@@ -1,0 +1,128 @@
+{
+  "MitacMRD": [
+    {
+      "Id": "Dashboard_Baseboard_Voltages",
+      "Metrics": [
+        {
+          "MetricProperties": [
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P12V_VOLT_V",
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P12V_AUX_VOLT_V",
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P5V_VOLT_V",
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P3V3_AUX_VOLT_V",
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P1V8_BMC_AUX_VOLT_V",
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/voltage_Baseboard_P3V_BAT_VOLT_V"
+          ]
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT1S"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    },
+    {
+      "Id": "Dashboard_CPU_Temperatures",
+      "Metrics": [
+        {
+          "MetricProperties": [
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/temperature_CPU_0_TEMP_C"
+          ]
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT1S"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    },
+    {
+      "Id": "Dashboard_DIMM_Temperatures",
+      "Metrics": [
+        {
+          "MetricProperties": [
+          ]
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT1S"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    },
+    {
+      "Id": "Dashboard_PSU_Power",
+      "AppendLimit": 5760,
+      "Metrics": [
+        {
+          "MetricProperties": [
+            "/redfish/v1/Chassis/Baseboard_M810Z6/Sensors/power_System_Total_Power_PWR_W",
+            "/redfish/v1/Chassis/Chassis_M2810Z6/Sensors/power_PSU_0_PIN_PWR_W",
+            "/redfish/v1/Chassis/Chassis_M2810Z6/Sensors/power_PSU_0_POUT_PWR_W",
+            "/redfish/v1/Chassis/Chassis_M2810Z6/Sensors/power_PSU_1_PIN_PWR_W",
+            "/redfish/v1/Chassis/Chassis_M2810Z6/Sensors/power_PSU_1_POUT_PWR_W",
+            "/redfish/v1/Chassis/INTP_14_85/Sensors/power_INTP_Hotplug_P12V_N1_PIN_PWR_W",
+            "/redfish/v1/Chassis/INTP_14_85/Sensors/power_INTP_Hotplug_P12V_N2_PIN_PWR_W",
+            "/redfish/v1/Chassis/INTP_14_85/Sensors/power_INTP_Hotplug_GPU_N1_PIN_PWR_W",
+            "/redfish/v1/Chassis/INTP_14_85/Sensors/power_INTP_Hotplug_GPU_N2_PIN_PWR_W"
+          ]
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT30S"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    },
+    {
+      "Id": "Dashboard_Drive_Temperatures",
+      "Metrics": [
+        {
+          "MetricProperties": [
+	  ]
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT1S"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    },
+    {
+      "Id": "Dashboard_Drive_PDLU",
+      "Metrics": [
+        {
+          "MetricProperties": []
+        }
+      ],
+      "MetricReportDefinitionType": "Periodic",
+      "ReportActions": [
+        "RedfishEvent",
+        "LogToMetricReportsCollection"
+      ],
+      "Schedule": {
+        "RecurrenceInterval": "PT1H"
+      },
+      "ReportUpdates": "AppendWrapsWhenFull"
+    }
+  ]
+}

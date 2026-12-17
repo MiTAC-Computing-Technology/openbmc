@@ -1,0 +1,605 @@
+From 28ac313a151659629440565014652bf408322eb0 Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Thu, 17 Sep 2026 10:00:00 -0400
+Subject: [PATCH] hwmon: Add Broadcom PEX89000 temperature driver
+
+Add an I2C hwmon driver for the internal temperature sensors in
+Broadcom PEX89000-series PCIe switches.  The device is accessed through
+its CHIME-to-AXI bridge and internal SBus controller.
+
+Support the PEX89104 (chip ID C030) and PEX89048 (chip ID C034) command
+formats.  Export the highest reading from the main sensor and four remote
+sensors as temp1_input.
+
+Reject temperatures outside the physically plausible -40 to 150 degree
+Celsius range.  Verify an abrupt but valid change with a three-sample
+median and require it to persist across consecutive hwmon polls.  Log the
+complete SBus responses for filtered samples to aid diagnosis.  Confirmed
+valid high temperatures remain visible so warning and critical thresholds
+still work.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+Signed-off-by: Allen Kang <allen.kang@mitaccomputing.com>
+---
+ drivers/hwmon/Kconfig    |  14 ++
+ drivers/hwmon/Makefile   |   1 +
+ drivers/hwmon/pex89000.c | 533 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 548 insertions(+)
+ create mode 100644 drivers/hwmon/pex89000.c
+
+diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
+index ab08ff738eaf..8ac28fbcb713 100644
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -1806,4 +1806,18 @@ config SENSORS_PCF8591
+ 
+ source "drivers/hwmon/peci/Kconfig"
+ 
++config SENSORS_PEX89000
++	tristate "Broadcom PEX89000 PCIe switch temperature sensor"
++	depends on I2C
++	help
++	  If you say yes here you get temperature monitoring support for
++	  Broadcom PEX89000-series PCIe switches accessed through the
++	  CHIME-to-AXI bridge.  PEX89104 and PEX89048 are supported.
++
++	  The driver reports the highest temperature among the switch's main
++	  sensor and four remote sensors.
++
++	  This driver can also be built as a module. If so, the module will
++	  be called pex89000.
++
+ source "drivers/hwmon/pmbus/Kconfig"
+diff --git a/drivers/hwmon/Makefile b/drivers/hwmon/Makefile
+index 523082147c0c..4bc791205aa4 100644
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -184,6 +184,7 @@ obj-$(CONFIG_SENSORS_NZXT_SMART2) += nzxt-smart2.o
+ obj-$(CONFIG_SENSORS_OXP) += oxp-sensors.o
+ obj-$(CONFIG_SENSORS_PC87360)	+= pc87360.o
+ obj-$(CONFIG_SENSORS_PC87427)	+= pc87427.o
++obj-$(CONFIG_SENSORS_PEX89000)	+= pex89000.o
+ obj-$(CONFIG_SENSORS_PCF8591)	+= pcf8591.o
+ obj-$(CONFIG_SENSORS_POWERZ)	+= powerz.o
+ obj-$(CONFIG_SENSORS_POWR1220)  += powr1220.o
+diff --git a/drivers/hwmon/pex89000.c b/drivers/hwmon/pex89000.c
+new file mode 100644
+index 000000000000..716b131483a8
+--- /dev/null
++++ b/drivers/hwmon/pex89000.c
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware monitoring driver for Broadcom PEX89000-series PCIe switches
++ *
++ * Copyright (C) 2026 MiTAC Computing Technology Corporation
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/hwmon.h>
++#include <linux/i2c.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++
++#define PEX89000_CHIME_CMD_WRITE	0x03
++#define PEX89000_CHIME_CMD_READ		0x04
++#define PEX89000_CHIME_BYTE_ENABLE	0x0f
++
++#define PEX89000_CHIME_AXI_ADDR		0x001f0100
++#define PEX89000_CHIME_AXI_DATA		0x001f0104
++#define PEX89000_CHIME_AXI_CTL		0x001f0108
++
++#define PEX89000_AXI_WRITE		0x00000001
++#define PEX89000_AXI_READ		0x00000002
++#define PEX89000_AXI_READ_VALID		BIT(27)
++
++#define PEX89000_SBUS_WRITE_CMD		0xffe00004
++#define PEX89000_SBUS_WRITE_DATA	0xffe00008
++#define PEX89000_SBUS_READ_CMD		0xffe0000c
++#define PEX89000_SBUS_READ_DATA		0xffe00010
++#define PEX89000_CHIP_ID		0xfff00000
++
++#define PEX89000_CHIP_ID_C030		0xc030
++#define PEX89000_CHIP_ID_C034		0xc034
++
++#define PEX89000_C030_WRITE_CMD		0x00214c0b
++#define PEX89000_C030_READ_CMD		0x00224c14
++#define PEX89000_C034_WRITE_CMD		0x00212f0b
++#define PEX89000_C034_READ_CMD		0x00222f14
++
++#define PEX89000_SENSOR_FIRST		7
++#define PEX89000_SENSOR_COUNT		5
++#define PEX89000_SENSOR_SELECT_ENABLE	BIT(16)
++#define PEX89000_TEMP_RAW_MASK		GENMASK(10, 0)
++
++#define PEX89000_AXI_INITIAL_DELAY_US	10000
++#define PEX89000_AXI_POLL_DELAY_US	10000
++#define PEX89000_AXI_POLL_RETRIES	50
++
++/*
++ * Reject samples outside the physically plausible measurement range.  For a
++ * valid sample, a switch cannot physically change by this much between hwmon
++ * polls, so verify such a jump with two immediate reads and use their median.
++ * A valid but still-suspicious median must persist into the next hwmon poll.
++ */
++#define PEX89000_TEMP_MIN_VALID_MC	(-40000L)
++#define PEX89000_TEMP_MAX_VALID_MC	150000L
++#define PEX89000_TEMP_MAX_STEP_MC	30000L
++#define PEX89000_TEMP_CONFIRM_DELTA_MC	5000L
++#define PEX89000_TEMP_FILTER_SAMPLES	3
++#define PEX89000_TEMP_HISTORY_TIMEOUT	(5 * HZ)
++
++struct pex89000_data {
++	struct i2c_client *client;
++	struct mutex lock; /* Protect multi-transfer CHIME/SBus operations. */
++	u32 sbus_write_cmd;
++	u32 sbus_read_cmd;
++	u16 chip_id;
++	long last_temperature[PEX89000_SENSOR_COUNT];
++	bool last_temperature_valid[PEX89000_SENSOR_COUNT];
++	unsigned long last_temperature_updated[PEX89000_SENSOR_COUNT];
++	long pending_temperature[PEX89000_SENSOR_COUNT];
++	bool pending_temperature_valid[PEX89000_SENSOR_COUNT];
++};
++
++static void pex89000_encode_header(u8 *header, u32 offset, u8 command)
++{
++	header[0] = command & GENMASK(2, 0);
++	header[1] = (offset >> 14) & 0xff;
++	header[2] = (((offset >> 12) & 0x3) << 6) |
++		    (PEX89000_CHIME_BYTE_ENABLE << 2) |
++		    ((offset >> 10) & 0x3);
++	header[3] = (offset >> 2) & 0xff;
++}
++
++static int pex89000_chime_write(struct pex89000_data *data, u32 offset,
++				u32 value)
++{
++	struct i2c_msg msg;
++	u8 buffer[8];
++	int ret;
++
++	pex89000_encode_header(buffer, offset, PEX89000_CHIME_CMD_WRITE);
++	put_unaligned_be32(value, &buffer[4]);
++
++	msg.addr = data->client->addr;
++	msg.flags = 0;
++	msg.len = sizeof(buffer);
++	msg.buf = buffer;
++
++	ret = i2c_transfer(data->client->adapter, &msg, 1);
++	if (ret < 0)
++		return ret;
++	if (ret != 1)
++		return -EIO;
++
++	return 0;
++}
++
++static int pex89000_chime_read(struct pex89000_data *data, u32 offset,
++			       u8 value[4])
++{
++	struct i2c_msg msgs[2];
++	u8 header[4];
++	int ret;
++
++	pex89000_encode_header(header, offset, PEX89000_CHIME_CMD_READ);
++
++	msgs[0].addr = data->client->addr;
++	msgs[0].flags = 0;
++	msgs[0].len = sizeof(header);
++	msgs[0].buf = header;
++	msgs[1].addr = data->client->addr;
++	msgs[1].flags = I2C_M_RD;
++	msgs[1].len = 4;
++	msgs[1].buf = value;
++
++	ret = i2c_transfer(data->client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++	if (ret != ARRAY_SIZE(msgs))
++		return -EIO;
++
++	return 0;
++}
++
++static int pex89000_axi_write(struct pex89000_data *data, u32 reg, u32 value)
++{
++	int ret;
++
++	ret = pex89000_chime_write(data, PEX89000_CHIME_AXI_ADDR, reg);
++	if (ret)
++		return ret;
++
++	ret = pex89000_chime_write(data, PEX89000_CHIME_AXI_DATA, value);
++	if (ret)
++		return ret;
++
++	return pex89000_chime_write(data, PEX89000_CHIME_AXI_CTL,
++				     PEX89000_AXI_WRITE);
++}
++
++static int pex89000_axi_read(struct pex89000_data *data, u32 reg, u32 *value)
++{
++	u8 buffer[4];
++	u32 control;
++	int ret;
++	int retry;
++
++	ret = pex89000_chime_write(data, PEX89000_CHIME_AXI_ADDR, reg);
++	if (ret)
++		return ret;
++
++	ret = pex89000_chime_write(data, PEX89000_CHIME_AXI_CTL,
++				   PEX89000_AXI_READ);
++	if (ret)
++		return ret;
++
++	usleep_range(PEX89000_AXI_INITIAL_DELAY_US,
++		     PEX89000_AXI_INITIAL_DELAY_US + 2000);
++
++	for (retry = 0; retry < PEX89000_AXI_POLL_RETRIES; retry++) {
++		ret = pex89000_chime_read(data, PEX89000_CHIME_AXI_CTL,
++					  buffer);
++		if (ret)
++			return ret;
++
++		/* The CHIME control status is returned in little-endian order. */
++		control = get_unaligned_le32(buffer);
++		if (control & PEX89000_AXI_READ_VALID)
++			break;
++
++		usleep_range(PEX89000_AXI_POLL_DELAY_US,
++			     PEX89000_AXI_POLL_DELAY_US + 2000);
++	}
++
++	if (retry == PEX89000_AXI_POLL_RETRIES)
++		return -ETIMEDOUT;
++
++	ret = pex89000_chime_read(data, PEX89000_CHIME_AXI_DATA, buffer);
++	if (ret)
++		return ret;
++
++	/* AXI register data is returned in big-endian order. */
++	*value = get_unaligned_be32(buffer);
++
++	return 0;
++}
++
++static int pex89000_read_sensor(struct pex89000_data *data, int sensor,
++				long *temperature, u32 *response)
++{
++	u32 raw;
++	int ret;
++
++	ret = pex89000_axi_write(data, PEX89000_SBUS_WRITE_CMD,
++				 data->sbus_write_cmd);
++	if (ret)
++		return ret;
++
++	ret = pex89000_axi_write(data, PEX89000_SBUS_WRITE_DATA,
++				 PEX89000_SENSOR_SELECT_ENABLE | sensor);
++	if (ret)
++		return ret;
++
++	ret = pex89000_axi_write(data, PEX89000_SBUS_READ_CMD,
++				 data->sbus_read_cmd);
++	if (ret)
++		return ret;
++
++	ret = pex89000_axi_read(data, PEX89000_SBUS_READ_DATA, response);
++	if (ret)
++		return ret;
++	if (!*response)
++		return -ENODATA;
++
++	raw = FIELD_GET(PEX89000_TEMP_RAW_MASK, *response);
++
++	/* Temperature in millidegrees Celsius: 366.812 - 0.2454 * raw. */
++	*temperature = 366812L -
++		DIV_ROUND_CLOSEST((long)raw * 2454, 10);
++
++	return 0;
++}
++
++static bool pex89000_temperature_valid(long temperature)
++{
++	return temperature >= PEX89000_TEMP_MIN_VALID_MC &&
++	       temperature <= PEX89000_TEMP_MAX_VALID_MC;
++}
++
++static bool pex89000_temperature_jump(struct pex89000_data *data, int index,
++				      long temperature)
++{
++	long delta;
++
++	if (!data->last_temperature_valid[index])
++		return false;
++
++	if (time_after(jiffies, data->last_temperature_updated[index] +
++		       PEX89000_TEMP_HISTORY_TIMEOUT)) {
++		data->last_temperature_valid[index] = false;
++		data->pending_temperature_valid[index] = false;
++		return false;
++	}
++
++	delta = temperature - data->last_temperature[index];
++	if (delta < 0)
++		delta = -delta;
++
++	return delta > PEX89000_TEMP_MAX_STEP_MC;
++}
++
++static long pex89000_median3(long a, long b, long c)
++{
++	if (a > b)
++		swap(a, b);
++	if (b > c)
++		swap(b, c);
++	if (a > b)
++		swap(a, b);
++
++	return b;
++}
++
++static void pex89000_log_samples(struct pex89000_data *data, int sensor,
++				 const char *action,
++				 const long samples[PEX89000_TEMP_FILTER_SAMPLES],
++				 const u32 responses[PEX89000_TEMP_FILTER_SAMPLES],
++				 long median)
++{
++	dev_warn_ratelimited(&data->client->dev,
++			     "sensor=%d action=%s samples=%ld/0x%08x,%ld/0x%08x,%ld/0x%08x median=%ldmC\n",
++			     sensor, action, samples[0], responses[0], samples[1],
++			     responses[1], samples[2], responses[2], median);
++}
++
++static int pex89000_read_filtered_sensor(struct pex89000_data *data,
++					 int sensor, long *temperature)
++{
++	long samples[PEX89000_TEMP_FILTER_SAMPLES];
++	long delta;
++	u32 responses[PEX89000_TEMP_FILTER_SAMPLES];
++	int index = sensor - PEX89000_SENSOR_FIRST;
++	int ret;
++	int i;
++
++	ret = pex89000_read_sensor(data, sensor, &samples[0], &responses[0]);
++	if (ret)
++		return ret;
++
++	if (pex89000_temperature_valid(samples[0]) &&
++	    !pex89000_temperature_jump(data, index, samples[0])) {
++		data->pending_temperature_valid[index] = false;
++		*temperature = samples[0];
++		return 0;
++	}
++
++	for (i = 1; i < PEX89000_TEMP_FILTER_SAMPLES; i++) {
++		ret = pex89000_read_sensor(data, sensor, &samples[i],
++					   &responses[i]);
++		if (ret)
++			return ret;
++	}
++
++	*temperature = pex89000_median3(samples[0], samples[1], samples[2]);
++
++	if (!pex89000_temperature_valid(*temperature)) {
++		data->pending_temperature_valid[index] = false;
++		pex89000_log_samples(data, sensor, "invalid", samples, responses,
++				     *temperature);
++		return -EAGAIN;
++	}
++
++	if (!pex89000_temperature_jump(data, index, *temperature)) {
++		data->pending_temperature_valid[index] = false;
++		pex89000_log_samples(data, sensor, "filtered", samples, responses,
++				     *temperature);
++		return 0;
++	}
++
++	if (data->pending_temperature_valid[index]) {
++		delta = *temperature - data->pending_temperature[index];
++		if (delta < 0)
++			delta = -delta;
++		if (delta <= PEX89000_TEMP_CONFIRM_DELTA_MC) {
++			data->pending_temperature_valid[index] = false;
++			pex89000_log_samples(data, sensor, "confirmed", samples,
++					     responses, *temperature);
++			return 0;
++		}
++	}
++
++	data->pending_temperature[index] = *temperature;
++	data->pending_temperature_valid[index] = true;
++	pex89000_log_samples(data, sensor, "deferred", samples, responses,
++			     *temperature);
++
++	return -EAGAIN;
++}
++
++static void pex89000_clear_filter_state(struct pex89000_data *data, int index)
++{
++	data->last_temperature_valid[index] = false;
++	data->pending_temperature_valid[index] = false;
++}
++
++static void pex89000_clear_all_filter_state(struct pex89000_data *data)
++{
++	int index;
++
++	for (index = 0; index < PEX89000_SENSOR_COUNT; index++)
++		pex89000_clear_filter_state(data, index);
++}
++
++static int pex89000_read_temperature(struct pex89000_data *data, long *value)
++{
++	long highest = 0;
++	bool valid = false;
++	long temperature;
++	int index;
++	int sensor;
++	int ret;
++
++	mutex_lock(&data->lock);
++
++	for (sensor = PEX89000_SENSOR_FIRST;
++	     sensor < PEX89000_SENSOR_FIRST + PEX89000_SENSOR_COUNT;
++	     sensor++) {
++		index = sensor - PEX89000_SENSOR_FIRST;
++		ret = pex89000_read_filtered_sensor(data, sensor, &temperature);
++		if (ret == -ENODATA) {
++			pex89000_clear_filter_state(data, index);
++			continue;
++		}
++		if (ret == -EAGAIN)
++			continue;
++		if (ret) {
++			pex89000_clear_all_filter_state(data);
++			goto out_unlock;
++		}
++
++		data->last_temperature[index] = temperature;
++		data->last_temperature_valid[index] = true;
++		data->last_temperature_updated[index] = jiffies;
++
++		if (!valid || temperature > highest)
++			highest = temperature;
++		valid = true;
++	}
++
++	if (!valid) {
++		ret = -ENODATA;
++		goto out_unlock;
++	}
++
++	*value = highest;
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&data->lock);
++	return ret;
++}
++
++static umode_t pex89000_is_visible(const void *drvdata,
++				   enum hwmon_sensor_types type, u32 attr,
++				   int channel)
++{
++	if (type == hwmon_temp && attr == hwmon_temp_input && channel == 0)
++		return 0444;
++
++	return 0;
++}
++
++static int pex89000_read(struct device *dev, enum hwmon_sensor_types type,
++			 u32 attr, int channel, long *value)
++{
++	struct pex89000_data *data = dev_get_drvdata(dev);
++
++	if (type != hwmon_temp || attr != hwmon_temp_input || channel != 0)
++		return -EOPNOTSUPP;
++
++	return pex89000_read_temperature(data, value);
++}
++
++static const struct hwmon_ops pex89000_hwmon_ops = {
++	.is_visible = pex89000_is_visible,
++	.read = pex89000_read,
++};
++
++static const struct hwmon_channel_info * const pex89000_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info pex89000_chip_info = {
++	.ops = &pex89000_hwmon_ops,
++	.info = pex89000_hwmon_info,
++};
++
++static int pex89000_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct pex89000_data *data;
++	struct device *hwmon_dev;
++	u32 chip_id_reg;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return dev_err_probe(dev, -EOPNOTSUPP,
++				     "adapter does not support raw I2C transfers\n");
++
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	data->client = client;
++	mutex_init(&data->lock);
++
++	mutex_lock(&data->lock);
++	ret = pex89000_axi_read(data, PEX89000_CHIP_ID, &chip_id_reg);
++	mutex_unlock(&data->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++
++	data->chip_id = chip_id_reg >> 16;
++	if (data->chip_id == PEX89000_CHIP_ID_C030) {
++		data->sbus_write_cmd = PEX89000_C030_WRITE_CMD;
++		data->sbus_read_cmd = PEX89000_C030_READ_CMD;
++	} else if (data->chip_id == PEX89000_CHIP_ID_C034) {
++		data->sbus_write_cmd = PEX89000_C034_WRITE_CMD;
++		data->sbus_read_cmd = PEX89000_C034_READ_CMD;
++	} else {
++		return dev_err_probe(dev, -ENODEV,
++				     "unsupported chip ID 0x%04x\n",
++				     data->chip_id);
++	}
++
++	i2c_set_clientdata(client, data);
++
++	hwmon_dev =
++		devm_hwmon_device_register_with_info(dev, "pex89000", data,
++						     &pex89000_chip_info, NULL);
++	if (IS_ERR(hwmon_dev))
++		return dev_err_probe(dev, PTR_ERR(hwmon_dev),
++				     "failed to register hwmon device\n");
++
++	dev_info(dev, "detected PEX89000 switch, chip ID 0x%04x\n",
++		 data->chip_id);
++
++	return 0;
++}
++
++static const struct i2c_device_id pex89000_id[] = {
++	{ "pex89000" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, pex89000_id);
++
++static const struct of_device_id pex89000_of_match[] = {
++	{ .compatible = "brcm,pex89000" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pex89000_of_match);
++
++static struct i2c_driver pex89000_driver = {
++	.driver = {
++		.name = "pex89000",
++		.of_match_table = pex89000_of_match,
++	},
++	.probe = pex89000_probe,
++	.id_table = pex89000_id,
++};
++module_i2c_driver(pex89000_driver);
++
++MODULE_AUTHOR("MiTAC Computing Technology Corporation");
++MODULE_DESCRIPTION("Broadcom PEX89000 PCIe switch temperature driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0

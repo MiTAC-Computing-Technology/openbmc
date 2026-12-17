@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Mon, 09 Nov 2026 11:31:42 +0800
+Subject: [PATCH] psusensor: Support hwmon attribute as threshold source
+
+Add an optional "Source" field to Entity Manager thresholds. When it is
+set, psusensor reads the threshold value from the named hwmon attribute
+(for example power1_cap_max of the AMD SBRMI driver) and scales it like
+the sensor reading, so the threshold follows the installed hardware
+instead of a fixed number.
+
+A threshold takes either Value or Source, never both, and one of them is
+required.
+
+The attribute value must be greater than 0. A value that cannot be read
+or is not above 0 means the source is not ready, for example the CPU is
+not ready after the host powers on, and the threshold stays NA. psusensor
+retries every 10 seconds, up to 18 attempts, only while the sensor is
+readable. An attribute that does not exist is not retried. The hwmon
+directory is taken from the current input path, because the device can be
+probed again with a different hwmon number.
+
+A value that was already read from Source is kept when a rescan cannot
+read it, and a sensor is not recreated only because its Source cannot be
+read at that moment.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/Thresholds.cpp        | 70 ++++++++++++++++++++++++++++++---
+ src/Thresholds.hpp        | 18 ++++++++-
+ src/psu/PSUSensor.cpp     | 98 ++++++++++++++++++++++++++++++++++++++++++++++-
+ src/psu/PSUSensor.hpp     | 13 +++++++
+ src/psu/PSUSensorMain.cpp | 23 ++++++++++-
+ 5 files changed, 212 insertions(+), 10 deletions(-)
+
+diff --git a/src/Thresholds.cpp b/src/Thresholds.cpp
+index 2489fc8..46828fd 100644
+--- a/src/Thresholds.cpp
++++ b/src/Thresholds.cpp
+@@ -18,8 +18,11 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <filesystem>
++#include <fstream>
+ #include <limits>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -54,10 +57,36 @@ Direction findThresholdDirection(const std::string& direct)
+     return Direction::ERROR;
+ }
+ 
++bool isValidThresholdSource(const std::string& source)
++{
++    return !source.empty() &&
++           std::filesystem::path(source).filename() == source;
++}
++
++std::optional<double> readThresholdSource(const std::string& sourceDir,
++                                          const std::string& source,
++                                          double scale)
++{
++    if (!isValidThresholdSource(source))
++    {
++        return std::nullopt;
++    }
++
++    std::ifstream file(std::filesystem::path(sourceDir) / source);
++    double raw = 0;
++    // A value that is not above 0 means the source is not ready yet.
++    if (!(file >> raw) || !(raw > 0))
++    {
++        return std::nullopt;
++    }
++    return raw / scale;
++}
++
+ bool parseThresholdsFromConfig(
+     const SensorData& sensorData,
+     std::vector<thresholds::Threshold>& thresholdVector,
+-    const std::string* matchLabel, const int* sensorIndex)
++    const std::string* matchLabel, const int* sensorIndex,
++    const std::string* sourceDir, double sourceScale)
+ {
+     for (const auto& [intf, cfg] : sensorData)
+     {
+@@ -108,8 +137,10 @@ bool parseThresholdsFromConfig(
+         auto directionFind = cfg.find("Direction");
+         auto severityFind = cfg.find("Severity");
+         auto valueFind = cfg.find("Value");
+-        if (valueFind == cfg.end() || severityFind == cfg.end() ||
+-            directionFind == cfg.end())
++        auto sourceFind = cfg.find("Source");
++        // Exactly one of Value and Source must be given.
++        if ((valueFind == cfg.end()) == (sourceFind == cfg.end()) ||
++            severityFind == cfg.end() || directionFind == cfg.end())
+         {
+             lg2::error(
+                 "Malformed threshold on configuration interface: '{INTERFACE}'",
+@@ -129,9 +160,38 @@ bool parseThresholdsFromConfig(
+         {
+             continue;
+         }
+-        double val = std::visit(VariantToDoubleVisitor(), valueFind->second);
+ 
+-        thresholdVector.emplace_back(level, direction, val, hysteresis);
++        // The value comes from either Source or Value. A threshold whose
++        // Source cannot be read stays NaN, which means not configured (NA).
++        std::string source;
++        if (sourceFind != cfg.end() && sourceDir != nullptr)
++        {
++            source = std::visit(VariantToStringVisitor(), sourceFind->second);
++            if (!isValidThresholdSource(source))
++            {
++                lg2::error("Invalid threshold Source '{SOURCE}'", "SOURCE",
++                           source);
++                source.clear();
++            }
++        }
++        std::optional<double> val;
++        bool sourceResolved = false;
++        if (!source.empty())
++        {
++            val = readThresholdSource(*sourceDir, source, sourceScale);
++            sourceResolved = val.has_value();
++        }
++        if (!val && valueFind != cfg.end())
++        {
++            val = std::visit(VariantToDoubleVisitor(), valueFind->second);
++        }
++
++        thresholdVector.emplace_back(
++            level, direction,
++            val.value_or(std::numeric_limits<double>::quiet_NaN()),
++            hysteresis);
++        thresholdVector.back().source = source;
++        thresholdVector.back().sourceResolved = sourceResolved;
+     }
+     return true;
+ }
+diff --git a/src/Thresholds.hpp b/src/Thresholds.hpp
+index 17c2649..ed83610 100644
+--- a/src/Thresholds.hpp
++++ b/src/Thresholds.hpp
+@@ -12,6 +12,7 @@
+ #include <limits>
+ #include <list>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -48,6 +49,10 @@ struct Threshold
+     double value;
+     double hysteresis;
+     bool writeable;
++    // hwmon attribute that supplies the value (see parseThresholdsFromConfig)
++    // and whether the value has been read from it.
++    std::string source;
++    bool sourceResolved = false;
+ 
+     bool operator==(const Threshold& rhs) const
+     {
+@@ -118,10 +123,21 @@ struct ThresholdTimer
+     std::list<TimerPair> timers;
+ };
+ 
++// A threshold Source must be a plain hwmon attribute name, never a path.
++bool isValidThresholdSource(const std::string& source);
++
++// Read a threshold value from the hwmon attribute 'source' in 'sourceDir' and
++// divide it by 'scale'. Returns nullopt if the attribute cannot be read or its
++// value is not above 0, which means the source is not ready.
++std::optional<double> readThresholdSource(const std::string& sourceDir,
++                                          const std::string& source,
++                                          double scale);
++
+ bool parseThresholdsFromConfig(
+     const SensorData& sensorData,
+     std::vector<thresholds::Threshold>& thresholdVector,
+-    const std::string* matchLabel = nullptr, const int* sensorIndex = nullptr);
++    const std::string* matchLabel = nullptr, const int* sensorIndex = nullptr,
++    const std::string* sourceDir = nullptr, double sourceScale = 1.0);
+ 
+ // Sensors touched by parseThresholdFromAttr() are forcibly updated with given
+ // parameters, so callers are encouraged to specify a sane hysteresis value for
+diff --git a/src/psu/PSUSensor.cpp b/src/psu/PSUSensor.cpp
+index 0f49644..5074743 100644
+--- a/src/psu/PSUSensor.cpp
++++ b/src/psu/PSUSensor.cpp
+@@ -34,10 +34,12 @@
+ #include <array>
+ #include <chrono>
+ #include <cstddef>
++#include <filesystem>
+ #include <limits>
+ #include <memory>
+ #include <stdexcept>
+ #include <string>
++#include <system_error>
+ #include <utility>
+ #include <vector>
+ 
+@@ -149,6 +151,13 @@ void PSUSensor::activate(const std::string& newPath,
+ 
+     path = newPath;
+     i2cDevice = newI2CDevice;
++    if (pathChanged)
++    {
++        // The hwmon device was probed again, so give thresholds that use
++        // Source a fresh set of attempts.
++        sourceAttempts = 0;
++        nextSourceAttempt = {};
++    }
+     inputDev.open(path, boost::asio::random_access_file::read_only);
+     markAvailable(true);
+     setupRead();
+@@ -190,6 +199,8 @@ void PSUSensor::setupRead()
+         return;
+     }
+ 
++    resolveThresholdSources();
++
+     if (buffer == nullptr)
+     {
+         lg2::error("Buffer was invalid?");
+@@ -215,6 +226,89 @@ void PSUSensor::setupRead()
+         });
+ }
+ 
++// Retry thresholds whose value comes from an hwmon attribute (Source) until
++// it can be read. Only runs while the sensor is readable, so the attempts are
++// spent while the host is powered on.
++void PSUSensor::resolveThresholdSources()
++{
++    if (sourceAttempts >= maxSourceAttempts || path.empty())
++    {
++        return;
++    }
++
++    sourceUnsupported.resize(thresholds.size(), false);
++    auto isPending = [this](size_t i) {
++        return !thresholds[i].source.empty() && !thresholds[i].sourceResolved &&
++               !sourceUnsupported[i];
++    };
++
++    bool anyPending = false;
++    for (size_t i = 0; i < thresholds.size(); i++)
++    {
++        anyPending = anyPending || isPending(i);
++    }
++    if (!anyPending)
++    {
++        return;
++    }
++
++    auto now = std::chrono::steady_clock::now();
++    if (now < nextSourceAttempt)
++    {
++        return;
++    }
++    nextSourceAttempt = now + std::chrono::seconds(sourceRetryIntervalSec);
++    ++sourceAttempts;
++
++    // The hwmon directory can change when the device is probed again, so
++    // always use the directory of the current input path.
++    std::filesystem::path dir = std::filesystem::path(path).parent_path();
++    bool changed = false;
++    bool stillPending = false;
++    for (size_t i = 0; i < thresholds.size(); i++)
++    {
++        if (!isPending(i))
++        {
++            continue;
++        }
++
++        auto& threshold = thresholds[i];
++        std::error_code ec;
++        if (!std::filesystem::exists(dir / threshold.source, ec))
++        {
++            sourceUnsupported[i] = true;
++            lg2::info("'{NAME}' does not support threshold Source '{SOURCE}'",
++                      "NAME", name, "SOURCE", threshold.source);
++            continue;
++        }
++
++        auto value = thresholds::readThresholdSource(
++            dir.string(), threshold.source, sensorFactor);
++        if (!value)
++        {
++            stillPending = true;
++            continue;
++        }
++
++        threshold.value = *value;
++        threshold.sourceResolved = true;
++        changed = true;
++        lg2::info("'{NAME}' threshold Source '{SOURCE}' resolved to {VALUE}",
++                  "NAME", name, "SOURCE", threshold.source, "VALUE", *value);
++    }
++
++    if (changed)
++    {
++        thresholds::updateThresholds(this);
++    }
++    if (stillPending && sourceAttempts >= maxSourceAttempts)
++    {
++        lg2::error(
++            "'{NAME}' gave up reading threshold Source after {COUNT} attempts",
++            "NAME", name, "COUNT", sourceAttempts);
++    }
++}
++
+ void PSUSensor::restartRead()
+ {
+     std::weak_ptr<PSUSensor> weakRef = weak_from_this();
+@@ -329,7 +423,7 @@ bool PSUSensor::requiresRecreation(
+     size_t configuredCount = 0;
+     for (const auto& th : thresholds)
+     {
+-        if (!std::isnan(th.value))
++        if (!std::isnan(th.value) || !th.source.empty())
+         {
+             configuredCount++;
+         }
+@@ -337,7 +431,7 @@ bool PSUSensor::requiresRecreation(
+     size_t newConfiguredCount = 0;
+     for (const auto& th : newThresholds)
+     {
+-        if (!std::isnan(th.value))
++        if (!std::isnan(th.value) || !th.source.empty())
+         {
+             newConfiguredCount++;
+         }
+diff --git a/src/psu/PSUSensor.hpp b/src/psu/PSUSensor.hpp
+index 65832de..eaf166e 100644
+--- a/src/psu/PSUSensor.hpp
++++ b/src/psu/PSUSensor.hpp
+@@ -13,6 +13,7 @@
+ #include <sdbusplus/asio/object_server.hpp>
+ 
+ #include <array>
++#include <chrono>
+ #include <cstddef>
+ #include <memory>
+ #include <string>
+@@ -72,6 +73,7 @@ class PSUSensor : public Sensor, public std::enable_shared_from_this<PSUSensor>
+     double sensorOffset;
+     thresholds::ThresholdTimer thresholdTimer;
+     void restartRead();
++    void resolveThresholdSources();
+     void handleResponse(const boost::system::error_code& err, size_t bytesRead);
+     void checkThresholds() override;
+     unsigned int sensorPollMs = defaultSensorPollMs;
+@@ -79,6 +81,17 @@ class PSUSensor : public Sensor, public std::enable_shared_from_this<PSUSensor>
+ 
+     static constexpr size_t warnAfterErrorCount = 10;
+ 
++    // Thresholds that take their value from an hwmon attribute (Source) are
++    // retried while the sensor is readable, because the attribute may not be
++    // usable yet when the sensor is created (for example the CPU is not ready
++    // after the host powers on).
++    static constexpr unsigned int sourceRetryIntervalSec = 10;
++    static constexpr unsigned int maxSourceAttempts = 18; // 3 minutes
++    unsigned int sourceAttempts = 0;
++    std::chrono::steady_clock::time_point nextSourceAttempt{};
++    // Thresholds whose Source attribute does not exist, never retried.
++    std::vector<bool> sourceUnsupported;
++
+   public:
+     static constexpr double defaultSensorPoll = 1.0;
+     static constexpr unsigned int defaultSensorPollMs =
+diff --git a/src/psu/PSUSensorMain.cpp b/src/psu/PSUSensorMain.cpp
+index 84516e5..34673b2 100644
+--- a/src/psu/PSUSensorMain.cpp
++++ b/src/psu/PSUSensorMain.cpp
+@@ -457,7 +457,11 @@ static void createSensorsCallback(
+             }
+ 
+             std::vector<thresholds::Threshold> confThresholds;
+-            if (!parseThresholdsFromConfig(*sensorData, confThresholds))
++            // Only the number of thresholds matters here, but pass the hwmon
++            // directory so thresholds that use Source are still counted.
++            const std::string hwmonDir = directory.string();
++            if (!parseThresholdsFromConfig(*sensorData, confThresholds, nullptr,
++                                           nullptr, &hwmonDir))
+             {
+                 lg2::error("error populating total thresholds");
+             }
+@@ -979,9 +983,13 @@ static void createSensorsCallback(
+                 thresholdLabel = "DIMM";
+             }
+ 
++            // A threshold with Source takes its value from the hwmon attribute
++            // (for example power1_cap_max), scaled like the sensor reading.
++            const std::string hwmonDir = directory.string();
+             std::vector<thresholds::Threshold> sensorThresholds;
+             if (!parseThresholdsFromConfig(*sensorData, sensorThresholds,
+-                                           &thresholdLabel))
++                                           &thresholdLabel, nullptr, &hwmonDir,
++                                           factor))
+             {
+                 lg2::error("error populating thresholds for '{NAME}'", "NAME",
+                            sensorNameSubStr);
+@@ -1062,7 +1070,18 @@ static void createSensorsCallback(
+                                 oldThreshold.direction ==
+                                     newThreshold.direction)
+                             {
++                                // Keep a value that was already read from
++                                // Source when it cannot be read again now.
++                                if (oldThreshold.sourceResolved &&
++                                    !newThreshold.sourceResolved &&
++                                    !newThreshold.source.empty())
++                                {
++                                    break;
++                                }
+                                 oldThreshold.value = newThreshold.value;
++                                oldThreshold.source = newThreshold.source;
++                                oldThreshold.sourceResolved =
++                                    newThreshold.sourceResolved;
+                                 if (!std::isnan(newThreshold.hysteresis))
+                                 {
+                                     oldThreshold.hysteresis =
+--
+2.43.0
+

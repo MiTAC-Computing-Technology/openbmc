@@ -1,0 +1,783 @@
+From 10bacc4c7710a0b73577f1101c01b995539d36c6 Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Fri, 13 Nov 2026 06:30:09 +0000
+Subject: [PATCH 1/1] fbida: Base on SMBIOS table to load postcode map.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ early_vga.c                          |  35 ++++-
+ fbiconfig.c                          |   5 +
+ fbiconfig.h                          |   2 +
+ meson.build                          |  15 +++
+ postcode/fbida_%.bbappend.example    |  39 ++++++
+ postcode/postcode-amd.json           |   2 +
+ postcode/postcode-map-select         | 190 +++++++++++++++++++++++++++
+ postcode/postcode-map-select.default |  22 ++++
+ postcode/postcode-map-select.path    |  11 ++
+ postcode/postcode-map-select.service |  27 ++++
+ postcode_map.c                       | 156 ++++++++++++++++++----
+ postcode_map.h                       |  16 ++-
+ 12 files changed, 487 insertions(+), 33 deletions(-)
+ create mode 100644 postcode/fbida_%.bbappend.example
+ create mode 100644 postcode/postcode-map-select
+ create mode 100644 postcode/postcode-map-select.default
+ create mode 100644 postcode/postcode-map-select.path
+ create mode 100644 postcode/postcode-map-select.service
+
+diff --git a/early_vga.c b/early_vga.c
+index 9ef78fa..0fb3522 100644
+--- a/early_vga.c
++++ b/early_vga.c
+@@ -512,6 +512,15 @@ static void dlog(const char *fmt, ...)
+ }
+ 
+ static struct postcode_src *pcsrc;      /* --postcode-map, may be NULL */
++static int postcode_bytes = 2;          /* --postcode-bytes, 1..8 */
++
++/* keep the low 'postcode_bytes' bytes of a code */
++static uint64_t post_trim(uint64_t code)
++{
++    if (postcode_bytes >= 8)
++        return code;
++    return code & ((UINT64_C(1) << (8 * postcode_bytes)) - 1);
++}
+ static struct net_sys netsys;           /* system backend for the network info */
+ static struct net_ops netops;
+ static int64_t t_start;                 /* for the link-up grace period */
+@@ -549,9 +558,12 @@ static void post_set_text(struct post_state *st, const char *text, const char *m
+ static void post_set_code(struct post_state *st, uint64_t code)
+ {
+     char text[POSTCODE_INFO_LEN];
+-    const char *m = postcode_src_lookup(pcsrc, code);
++    const char *m;
+ 
+-    snprintf(text, sizeof(text), "Post Code: 0x%04" PRIX64, code);
++    code = post_trim(code);
++    m = postcode_src_lookup(pcsrc, code);
++    /* 2 hex digits per byte: 0x00A0 (2 bytes), 0xEF000063 (4 bytes) */
++    snprintf(text, sizeof(text), "Post Code: 0x%0*" PRIX64, 2 * postcode_bytes, code);
+     post_set_text(st, text, m ? m : "");
+     st->code = code;
+     st->have_code = true;
+@@ -688,8 +700,17 @@ static void post_parse_value(DBusMessageIter *entry, struct post_state *st)
+             int n = 0;
+ 
+             dbus_message_iter_get_fixed_array(&array, &bytes, &n);
+-            if (bytes && n >= 2)
+-                post_set_code(st, ((uint64_t)bytes[1] << 8) | bytes[0]);
++            if (bytes && n >= 1) {
++                /* bytes[0] is the lowest byte (port 0x80), as snoopd sends
++                 * it with --byte-order=lsb; a shorter array is 0 extended,
++                 * bytes beyond --postcode-bytes are ignored */
++                uint64_t code = 0;
++                int i, len = n < postcode_bytes ? n : postcode_bytes;
++
++                for (i = 0; i < len; i++)
++                    code |= (uint64_t)bytes[i] << (8 * i);
++                post_set_code(st, code);
++            }
+         } else {
+             dbg("Invalid data type for element of post code");
+         }
+@@ -1513,6 +1534,12 @@ int main(int argc, char *argv[])
+     net_sys_debug = debug_display;
+     net_sys_set_shared(&netsys, cfg_get_str(O_SHARED_NIC));
+     net_sys_set_shared_wait(&netsys, GET_SHARED_NIC_WAIT());
++    postcode_bytes = GET_POSTCODE_BYTES();
++    if (postcode_bytes < 1 || postcode_bytes > 8) {
++        fprintf(stderr, "early_vga: --postcode-bytes %d is not 1..8, using 2\n",
++                postcode_bytes);
++        postcode_bytes = 2;
++    }
+     {
+         char *pcpath = cfg_get_str(O_POSTCODE_MAP);
+ 
+diff --git a/fbiconfig.c b/fbiconfig.c
+index 13d835d..bc80bc9 100644
+--- a/fbiconfig.c
++++ b/fbiconfig.c
+@@ -207,6 +207,11 @@ struct cfg_cmdline fbi_cfg[] = {
+ 	.option   = { O_POSTCODE_MAP },
+ 	.needsarg = 1,
+ 	.desc     = "early_vga: JSON file which decodes POST codes into messages",
++    },{
++	.cmdline  = "postcode-bytes",
++	.option   = { O_POSTCODE_BYTES },
++	.needsarg = 1,
++	.desc     = "early_vga: POST code length in bytes, 1-8 (2; AMD: 4)",
+     },{
+ 	.cmdline  = "debug-display",
+ 	.option   = { O_DEBUG_DISPLAY },
+diff --git a/fbiconfig.h b/fbiconfig.h
+index 2a6b57b..1c09192 100644
+--- a/fbiconfig.h
++++ b/fbiconfig.h
+@@ -34,6 +34,7 @@
+ #define O_REPAINT	        O_OPTIONS, "repaint"
+ #define O_REMODESET	        O_OPTIONS, "remodeset"
+ #define O_POSTCODE_MAP	        O_OPTIONS, "postcode-map"
++#define O_POSTCODE_BYTES	O_OPTIONS, "postcode-bytes"
+ #define O_SHARED_NIC	        O_OPTIONS, "shared-nic"
+ #define O_SHARED_NIC_WAIT	        O_OPTIONS, "shared-nic-wait"
+ #define O_DEBUG_DISPLAY	        O_OPTIONS, "debug-display"
+@@ -74,6 +75,7 @@
+ #define GET_REPAINT()           cfg_get_int(O_REPAINT,        2)
+ #define GET_REMODESET()         cfg_get_int(O_REMODESET,      0)
+ #define GET_SHARED_NIC_WAIT()   cfg_get_int(O_SHARED_NIC_WAIT, 60)
++#define GET_POSTCODE_BYTES()    cfg_get_int(O_POSTCODE_BYTES,  2)
+ #define GET_DEBUG_DISPLAY()     cfg_get_bool(O_DEBUG_DISPLAY, 0)
+ 
+ #define GET_OPENGL()       	cfg_get_bool(O_OPENGL,        0)
+diff --git a/meson.build b/meson.build
+index 62f248f..60fdc3b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -134,6 +134,21 @@ install_data('postcode/postcode-intel.json', 'postcode/postcode-amd.json',
+              'postcode/postcode-none.json',
+              install_dir : get_option('datadir') / meson.project_name())
+ 
++# Points the --postcode-map link at the JSON file matching the CPU found in
++# the SMBIOS table (see the comment at the top of the script).
++install_data('postcode/postcode-map-select',
++             install_dir  : get_option('libexecdir') / meson.project_name(),
++             install_mode : 'rwxr-xr-x')
++install_data('postcode/postcode-map-select.default',
++             rename      : 'postcode-map-select',
++             install_dir : get_option('sysconfdir') / 'default')
++systemd_dep = dependency('systemd', required : false)
++if systemd_dep.found()
++    install_data('postcode/postcode-map-select.service',
++                 'postcode/postcode-map-select.path',
++                 install_dir : systemd_dep.get_variable(pkgconfig : 'systemdsystemunitdir'))
++endif
++
+ # build exiftran
+ exiftr_srcs  = [ 'exiftran.c', 'genthumbnail.c', 'jpegtools.c',
+                  'filter.c', 'op.c', 'readers.c', 'rd/read-jpeg.c',
+diff --git a/postcode/fbida_%.bbappend.example b/postcode/fbida_%.bbappend.example
+new file mode 100644
+index 0000000..2f519fe
+--- /dev/null
++++ b/postcode/fbida_%.bbappend.example
+@@ -0,0 +1,39 @@
++# Example: copy into your machine layer as recipes-.../fbida/fbida_%.bbappend
++#
++# Enables postcode-map-select, which on every boot
++#   1. creates the --postcode-map link (below /run) pointing at the platform
++#      default, before early_vga starts
++#   2. points it at a better matching file once SMBIOS has the CPU info
++
++inherit systemd
++
++# systemd.pc lets meson find the unit directory
++DEPENDS += "systemd"
++
++# busctl is used by postcode-map-select
++RDEPENDS:${PN} += "systemd"
++
++SYSTEMD_PACKAGES = "${PN}"
++SYSTEMD_SERVICE:${PN} += "postcode-map-select.service postcode-map-select.path"
++SYSTEMD_AUTO_ENABLE:${PN} = "enable"
++
++# must be exactly the path given to early_vga --postcode-map
++POSTCODE_MAP_LINK ?= "/run/early_vga/postcode-map.json"
++# used until SMBIOS has data: postcode-amd.json / postcode-intel.json / postcode-none.json
++POSTCODE_MAP_DEFAULT ?= "postcode-amd.json"
++
++do_install:append() {
++    sed -i \
++        -e 's|^#POSTCODE_MAP_LINK=.*|POSTCODE_MAP_LINK=${POSTCODE_MAP_LINK}|' \
++        -e 's|^#POSTCODE_MAP_DEFAULT=.*|POSTCODE_MAP_DEFAULT=${POSTCODE_MAP_DEFAULT}|' \
++        ${D}${sysconfdir}/default/postcode-map-select
++}
++
++FILES:${PN} += " \
++    ${libexecdir}/fbida/postcode-map-select \
++    ${sysconfdir}/default/postcode-map-select \
++"
++CONFFILES:${PN} += "${sysconfdir}/default/postcode-map-select"
++
++# early_vga itself (in its own service file), AMD: 32-bit POST codes
++#   /usr/bin/early_vga ... --postcode-map ${POSTCODE_MAP_LINK} --postcode-bytes 4
+diff --git a/postcode/postcode-amd.json b/postcode/postcode-amd.json
+index 6147a1a..3a3fe3e 100644
+--- a/postcode/postcode-amd.json
++++ b/postcode/postcode-amd.json
+@@ -6,6 +6,8 @@
+   "notes": [
+     "Lookup order: exact entry in 'codes' first, then the first matching entry in 'ranges', otherwise no message is shown.",
+     "Keys are hexadecimal strings; matching is numeric, so 0xA0, 0x00A0 and 0xa0 are the same code.",
++    "In 'codes' a digit may be X (or x) for 'don't care': 0xEFXXXX63 matches 0xEF000063 ... 0xEFFFFF63. Exact keys win over keys with X; among keys with X the one with more fixed digits wins. 'ranges' take plain numbers only.",
++    "AMD codes are 32 bits wide: run early_vga with --postcode-bytes 4 (and snoopd with -b 4 --byte-order=lsb).",
+     "Some 8-bit values are used by BOTH the AMI BIOS and the PSP bootloader with different meanings (for example 0xD0, 0xEA). Those entries list both meanings separated by ' / '.",
+     "16-bit AGESA codes (0xE0xx, 0xA1xx ...) are only reported if the BIOS/BMC path delivers more than one byte of the code.",
+     "Keep each message short (about 40 characters or less); longer text is truncated on screen."
+diff --git a/postcode/postcode-map-select b/postcode/postcode-map-select
+new file mode 100644
+index 0000000..173d2e1
+--- /dev/null
++++ b/postcode/postcode-map-select
+@@ -0,0 +1,190 @@
++#!/bin/sh
++#
++# postcode-map-select - point the early_vga POST code map link at the best
++# matching JSON file, using the CPU information which smbios-mdr publishes
++# from the SMBIOS table (xyz.openbmc_project.Smbios.MDR_V2).
++#
++# Candidates, most specific first (family/model in upper case hex):
++#     postcode-<vendor>-fam<FF>h-model<MM>h.json   e.g. postcode-amd-fam1Ah-model10h.json
++#     postcode-<vendor>-fam<FF>h.json              e.g. postcode-amd-fam1Ah.json
++#     postcode-<vendor>.json                       e.g. postcode-amd.json
++# <vendor> is "amd" or "intel".  The first one which exists in $DATADIR wins.
++#
++# The link is normally below /run, which is empty after every boot.  So it is
++# first created pointing at the platform default ($POSTCODE_MAP_DEFAULT) if
++# it does not exist, and only changed later when SMBIOS names a candidate
++# which exists.  The default stays in use when SMBIOS has no data yet (first
++# boot after a BMC flash, or a host which never finishes POST).
++# early_vga notices a new or changed link by itself, no restart is needed.
++#
++# Settings (environment, e.g. from /etc/default/postcode-map-select):
++#     POSTCODE_MAP_LINK     the path given to early_vga --postcode-map
++#     POSTCODE_MAP_DEFAULT  file in $POSTCODE_MAP_DIR used until SMBIOS has
++#                           data (empty: create no default link)
++#     POSTCODE_MAP_DIR      where the JSON files are
++#     SMBIOS_SERVICE        D-Bus service of smbios-mdr
++#     POLL_SECS             retry interval while SMBIOS has no CPU data
++#     SETTLE_SECS           delay before the first SMBIOS look (lets
++#                           smbios-mdr parse a table which was just written)
++#
++# Options:
++#     -n   dry run: print what would be done, change nothing
++#     -1   look once, do not wait for SMBIOS data
++#     -d   only create the default link if there is no link yet, then exit
++
++LINK="${POSTCODE_MAP_LINK:-/run/early_vga/postcode-map.json}"
++DATADIR="${POSTCODE_MAP_DIR:-/usr/share/fbida}"
++DEFAULT="${POSTCODE_MAP_DEFAULT-postcode-amd.json}"
++SERVICE="${SMBIOS_SERVICE:-xyz.openbmc_project.Smbios.MDR_V2}"
++POLL_SECS="${POLL_SECS:-30}"
++SETTLE_SECS="${SETTLE_SECS:-5}"
++
++IF_CPU="xyz.openbmc_project.Inventory.Item.Cpu"
++IF_ASSET="xyz.openbmc_project.Inventory.Decorator.Asset"
++IF_ITEM="xyz.openbmc_project.Inventory.Item"
++
++DRYRUN=0
++ONCE=0
++DEFAULT_ONLY=0
++while getopts "n1d" opt; do
++    case "$opt" in
++        n) DRYRUN=1 ;;
++        1) ONCE=1 ;;
++        d) DEFAULT_ONLY=1 ;;
++        *) echo "usage: $0 [-n] [-1] [-d]" >&2; exit 2 ;;
++    esac
++done
++
++log() {
++    echo "postcode-map-select: $*"
++}
++
++# busctl get-property prints  s "text"  /  q 26  /  b true
++prop_str() {
++    busctl get-property "$SERVICE" "$1" "$2" "$3" 2>/dev/null |
++        sed -n 's/^s "\(.*\)"$/\1/p'
++}
++prop_num() {
++    busctl get-property "$SERVICE" "$1" "$2" "$3" 2>/dev/null |
++        sed -n 's/^[qyunixt] \([0-9][0-9]*\)$/\1/p'
++}
++prop_bool() {
++    busctl get-property "$SERVICE" "$1" "$2" "$3" 2>/dev/null |
++        sed -n 's/^b \(true\|false\)$/\1/p'
++}
++
++# Print "vendor family model" of the first present CPU, nothing if unknown.
++cpu_info() {
++    for path in $(busctl --list tree "$SERVICE" 2>/dev/null); do
++        case "$path" in
++            /xyz/openbmc_project/inventory/*) ;;
++            *) continue ;;
++        esac
++
++        fam=$(prop_num "$path" "$IF_CPU" EffectiveFamily)
++        [ -n "$fam" ] || continue                   # not a CPU object
++        [ "$(prop_bool "$path" "$IF_ITEM" Present)" = "false" ] && continue
++
++        mfr=$(prop_str "$path" "$IF_ASSET" Manufacturer)
++        case "$mfr" in
++            *AMD*|*"Advanced Micro Devices"*|*AuthenticAMD*) vendor=amd ;;
++            *Intel*|*INTEL*|*GenuineIntel*)                  vendor=intel ;;
++            *) continue ;;                          # empty: table not parsed yet
++        esac
++
++        model=$(prop_num "$path" "$IF_CPU" EffectiveModel)
++        echo "$vendor $fam ${model:-}"
++        return 0
++    done
++    return 1
++}
++
++# Print the best existing candidate file for "vendor family model".
++pick_file() {
++    vendor=$1
++    fam=$(printf '%02X' "$2")
++    if [ -n "$3" ]; then
++        model=$(printf '%02X' "$3")
++        f="$DATADIR/postcode-$vendor-fam${fam}h-model${model}h.json"
++        [ -f "$f" ] && { echo "$f"; return 0; }
++    fi
++    f="$DATADIR/postcode-$vendor-fam${fam}h.json"
++    [ -f "$f" ] && { echo "$f"; return 0; }
++    f="$DATADIR/postcode-$vendor.json"
++    [ -f "$f" ] && { echo "$f"; return 0; }
++    return 1
++}
++
++# Replace the link atomically (rename over it), so early_vga never sees it
++# missing.  A regular file at $LINK was put there on purpose: leave it alone.
++set_link() {
++    target=$1
++
++    if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
++        log "$LINK is not a symbolic link, leaving it alone"
++        return 0
++    fi
++    if [ "$(readlink "$LINK" 2>/dev/null)" = "$target" ]; then
++        log "$LINK -> $target (unchanged)"
++        return 0
++    fi
++    if [ "$DRYRUN" = 1 ]; then
++        log "would set $LINK -> $target"
++        return 0
++    fi
++
++    mkdir -p "$(dirname "$LINK")" || return 1
++    tmp="$LINK.tmp.$$"
++    rm -f "$tmp"
++    if ln -s "$target" "$tmp" && mv -f "$tmp" "$LINK"; then
++        log "$LINK -> $target"
++        return 0
++    fi
++    rm -f "$tmp"
++    log "cannot update $LINK"
++    return 1
++}
++
++# Make sure early_vga has a map right away; never replaces an existing link.
++install_default() {
++    [ -n "$DEFAULT" ] || return 0
++    if [ -e "$LINK" ] || [ -L "$LINK" ]; then
++        return 0
++    fi
++    if [ ! -f "$DATADIR/$DEFAULT" ]; then
++        log "default $DATADIR/$DEFAULT does not exist, no default link"
++        return 0
++    fi
++    set_link "$DATADIR/$DEFAULT"
++}
++
++install_default
++[ "$DEFAULT_ONLY" = 1 ] && exit 0
++
++[ "$SETTLE_SECS" -gt 0 ] 2>/dev/null && sleep "$SETTLE_SECS"
++
++waited=0
++while :; do
++    info=$(cpu_info)
++    if [ -n "$info" ]; then
++        # shellcheck disable=SC2086
++        set -- $info
++        log "CPU: vendor $1, family $(printf '0x%X' "$2")${3:+, model $(printf '0x%X' "$3")}"
++        if file=$(pick_file "$@"); then
++            set_link "$file"
++            exit $?
++        fi
++        log "no postcode-$1*.json in $DATADIR, the current map stays"
++        exit 0
++    fi
++
++    if [ "$ONCE" = 1 ]; then
++        log "no CPU information from $SERVICE (yet), the current map stays"
++        exit 0
++    fi
++    if [ "$waited" = 0 ]; then
++        log "waiting for CPU information from $SERVICE (every ${POLL_SECS}s)"
++        waited=1
++    fi
++    sleep "$POLL_SECS"
++done
+diff --git a/postcode/postcode-map-select.default b/postcode/postcode-map-select.default
+new file mode 100644
+index 0000000..f951a96
+--- /dev/null
++++ b/postcode/postcode-map-select.default
+@@ -0,0 +1,22 @@
++# Installed as /etc/default/postcode-map-select, read by
++# postcode-map-select.service.  Uncomment to change a setting.
++
++# The path given to early_vga --postcode-map.  It must be the same path.
++# It is normally below /run: the service creates it again on every boot.
++#POSTCODE_MAP_LINK=/run/early_vga/postcode-map.json
++
++# Used until SMBIOS has CPU information (a file name in POSTCODE_MAP_DIR).
++# postcode-amd.json / postcode-intel.json / postcode-none.json; empty = none.
++#POSTCODE_MAP_DEFAULT=postcode-amd.json
++
++# Where the postcode-*.json files are installed.
++#POSTCODE_MAP_DIR=/usr/share/fbida
++
++# D-Bus service of smbios-mdr.
++#SMBIOS_SERVICE=xyz.openbmc_project.Smbios.MDR_V2
++
++# Retry interval (seconds) while SMBIOS has no CPU information yet.
++#POLL_SECS=30
++
++# Delay (seconds) before the first look at SMBIOS.
++#SETTLE_SECS=5
+diff --git a/postcode/postcode-map-select.path b/postcode/postcode-map-select.path
+new file mode 100644
+index 0000000..fd5361e
+--- /dev/null
++++ b/postcode/postcode-map-select.path
+@@ -0,0 +1,11 @@
++[Unit]
++Description=Select the early_vga POST code map again when the SMBIOS table changes
++
++[Path]
++# Where smbios-mdr stores the table the BIOS sent (check the path used by the
++# smbios-mdr version on your platform: smbiosFilePath in mdrv2.hpp).
++PathChanged=/var/lib/smbios/smbios2
++Unit=postcode-map-select.service
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/postcode/postcode-map-select.service b/postcode/postcode-map-select.service
+new file mode 100644
+index 0000000..fc9a8b9
+--- /dev/null
++++ b/postcode/postcode-map-select.service
+@@ -0,0 +1,27 @@
++[Unit]
++Description=Select the early_vga POST code map from the SMBIOS CPU information
++Documentation=file:/usr/libexec/fbida/postcode-map-select
++Wants=dbus.service
++After=dbus.service
++# The default link (ExecStartPre) is in place before early_vga starts.
++# Adjust to the name of the early_vga unit on your platform; ordering
++# against a unit which does not exist is ignored by systemd.
++Before=early_vga.service
++
++[Service]
++# ExecStartPre: the link is below /run, which is empty after every boot, so
++#   create it pointing at the platform default first (no D-Bus needed).
++# ExecStart: waits (polling) until smbios-mdr publishes a CPU, points the
++#   link at the best matching file, then exits.
++# Started again by postcode-map-select.path whenever a new SMBIOS table is
++# stored, so a CPU of another generation is picked up as well.
++Type=simple
++EnvironmentFile=-/etc/default/postcode-map-select
++ExecStartPre=/usr/libexec/fbida/postcode-map-select -d
++ExecStart=/usr/libexec/fbida/postcode-map-select
++Restart=on-failure
++RestartSec=30
++Nice=10
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/postcode_map.c b/postcode_map.c
+index 22665d6..e5ee50d 100644
+--- a/postcode_map.c
++++ b/postcode_map.c
+@@ -14,10 +14,13 @@
+ 
+ struct pc_entry { uint64_t code; char text[POSTCODE_TEXT_MAX]; };
+ struct pc_range { uint64_t from, to; char text[POSTCODE_TEXT_MAX]; };
++/* a code with don't care digits: matches if (code & mask) == value */
++struct pc_pattern { uint64_t value, mask; size_t order; char text[POSTCODE_TEXT_MAX]; };
+ 
+ struct postcode_map {
+-    struct pc_entry *e;  size_t ne;
+-    struct pc_range *r;  size_t nr;
++    struct pc_entry   *e;  size_t ne;
++    struct pc_pattern *p;  size_t np;
++    struct pc_range   *r;  size_t nr;
+ };
+ 
+ static void set_err(char *err, size_t errlen, const char *fmt, ...)
+@@ -33,28 +36,91 @@ static void set_err(char *err, size_t errlen, const char *fmt, ...)
+     va_end(ap);
+ }
+ 
+-/* "0x10", "0X0010", "10" (all hexadecimal) */
+-static bool parse_code(const char *s, uint64_t *out)
++static bool is_wild(char c)
+ {
+-    char *end;
+-    unsigned long long v;
++    return c == 'X' || c == 'x';
++}
++
++/*
++ * A code, possibly with don't care digits:
++ *   "0x10", "0X0010", "10"  (hexadecimal)
++ *   "0xEFXXXX63"            ('X' or 'x' = any hex digit)
++ * The "0x" prefix is always taken as the prefix, so "0xX3" is the pattern
++ * "X3".  Digits left of the ones written are zero, as for a plain number:
++ * "0xEFXXXX63" matches 0xEF123463 but not 0x01EF123463.
++ * The result is never "converted to a number" as a whole: it is a value and
++ * a mask, and a code matches if (code & *mask) == *value.  *mask is all ones
++ * when there is no wildcard.
++ */
++static bool parse_pattern(const char *s, uint64_t *value, uint64_t *mask)
++{
++    const char *start, *end;
++    uint64_t v = 0, m = ~(uint64_t)0;
++    size_t ndig, i;
+ 
+     while (isspace((unsigned char)*s))
+         s++;
+-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
++    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && s[2] != '\0' &&
++        !isspace((unsigned char)s[2]))
+         s += 2;
+-    if (!isxdigit((unsigned char)*s))
++    start = s;
++    while (isxdigit((unsigned char)*s) || is_wild(*s))
++        s++;
++    end = s;
++    while (isspace((unsigned char)*s))
++        s++;
++    ndig = (size_t)(end - start);
++    if (*s != '\0' || ndig == 0)
+         return false;
+-    errno = 0;
+-    v = strtoull(s, &end, 16);
+-    while (isspace((unsigned char)*end))
+-        end++;
+-    if (errno != 0 || *end != '\0')
++
++    /* skip leading zeros, so "0x0000000000000000A0" still fits */
++    while (ndig > 1 && *start == '0') {
++        start++;
++        ndig--;
++    }
++    if (ndig > 16)
++        return false;
++
++    for (i = 0; i < ndig; i++) {
++        char c = start[ndig - 1 - i];       /* i = nibble index from the right */
++        unsigned shift = (unsigned)(4 * i);
++
++        if (is_wild(c)) {
++            m &= ~((uint64_t)0xF << shift);
++        } else {
++            uint64_t d = isdigit((unsigned char)c) ? (uint64_t)(c - '0') :
++                         (uint64_t)(tolower((unsigned char)c) - 'a' + 10);
++            v |= d << shift;
++        }
++    }
++    *value = v;
++    *mask = m;
++    return true;
++}
++
++/* a plain code: no wildcards ("ranges" need two real numbers) */
++static bool parse_code(const char *s, uint64_t *out)
++{
++    uint64_t v, m;
++
++    if (!parse_pattern(s, &v, &m) || m != ~(uint64_t)0)
+         return false;
+     *out = v;
+     return true;
+ }
+ 
++static bool has_wild(const char *s)
++{
++    while (isspace((unsigned char)*s))
++        s++;
++    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
++        s += 2;
++    for (; *s; s++)
++        if (is_wild(*s))
++            return true;
++    return false;
++}
++
+ /* the screen font is only guaranteed for printable ASCII */
+ static void copy_text(char *dst, const char *src)
+ {
+@@ -72,6 +138,17 @@ static int cmp_entry(const void *a, const void *b)
+     return (x->code > y->code) - (x->code < y->code);
+ }
+ 
++/* more fixed digits first; same number: the one found first in the file */
++static int cmp_pattern(const void *a, const void *b)
++{
++    const struct pc_pattern *x = a, *y = b;
++    int bx = __builtin_popcountll(x->mask), by = __builtin_popcountll(y->mask);
++
++    if (bx != by)
++        return by - bx;
++    return (x->order > y->order) - (x->order < y->order);
++}
++
+ /* ---------------- building the map from a parsed document ---------------- */
+ 
+ static struct postcode_map *build_map(struct json_object *root, const char *name,
+@@ -106,23 +183,34 @@ static struct postcode_map *build_map(struct json_object *root, const char *name
+         }
+         n = (size_t)json_object_object_length(codes);
+         m->e = calloc(n ? n : 1, sizeof(*m->e));
+-        if (!m->e)
++        m->p = calloc(n ? n : 1, sizeof(*m->p));
++        if (!m->e || !m->p)
+             goto fail;
+         json_object_object_foreach(codes, key, val) {
+-            uint64_t c;
++            uint64_t v, mask;
+ 
+-            if (!parse_code(key, &c)) {
+-                set_err(err, errlen, "%s: bad code \"%.40s\"", name, key);
++            if (!parse_pattern(key, &v, &mask)) {
++                set_err(err, errlen, "%s: bad code \"%.40s\" (hex digits or X, at most 16)",
++                        name, key);
+                 goto fail;
+             }
+             if (!json_object_is_type(val, json_type_string)) {
+                 set_err(err, errlen, "%s: text of \"%.40s\" is not a string", name, key);
+                 goto fail;
+             }
+-            m->e[m->ne].code = c;
+-            copy_text(m->e[m->ne].text, json_object_get_string(val));
+-            m->ne++;
++            if (mask == ~(uint64_t)0) {
++                m->e[m->ne].code = v;
++                copy_text(m->e[m->ne].text, json_object_get_string(val));
++                m->ne++;
++            } else {
++                m->p[m->np].value = v;
++                m->p[m->np].mask = mask;
++                m->p[m->np].order = m->np;
++                copy_text(m->p[m->np].text, json_object_get_string(val));
++                m->np++;
++            }
+         }
++        qsort(m->p, m->np, sizeof(*m->p), cmp_pattern);
+         qsort(m->e, m->ne, sizeof(*m->e), cmp_entry);
+         /* 0xA0 and 0x00A0 are the same code: keep the first one */
+         for (i = 0, w = 0; i < m->ne; i++)
+@@ -155,7 +243,16 @@ static struct postcode_map *build_map(struct json_object *root, const char *name
+                 !parse_code(json_object_get_string(f), &r->from) ||
+                 !parse_code(json_object_get_string(t), &r->to) ||
+                 r->from > r->to) {
+-                set_err(err, errlen, "%s: bad entry #%zu in \"ranges\"", name, i);
++                bool wild = json_object_is_type(o, json_type_object) &&
++                            json_object_object_get_ex(o, "from", &f) &&
++                            json_object_object_get_ex(o, "to", &t) &&
++                            json_object_is_type(f, json_type_string) &&
++                            json_object_is_type(t, json_type_string) &&
++                            (has_wild(json_object_get_string(f)) ||
++                             has_wild(json_object_get_string(t)));
++
++                set_err(err, errlen, "%s: bad entry #%zu in \"ranges\"%s", name, i,
++                        wild ? " (X is only allowed in \"codes\")" : "");
+                 goto fail;
+             }
+             copy_text(r->text, json_object_get_string(x));
+@@ -364,16 +461,22 @@ const char *postcode_map_lookup(const struct postcode_map *m, uint64_t code)
+         if (hit)
+             return hit->text;
+     }
++    for (i = 0; i < m->np; i++)
++        if ((code & m->p[i].mask) == m->p[i].value)
++            return m->p[i].text;
+     for (i = 0; i < m->nr; i++)
+         if (code >= m->r[i].from && code <= m->r[i].to)
+             return m->r[i].text;
+     return NULL;
+ }
+ 
+-void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *ranges)
++void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *patterns,
++                        size_t *ranges)
+ {
+     if (codes)
+         *codes = m ? m->ne : 0;
++    if (patterns)
++        *patterns = m ? m->np : 0;
+     if (ranges)
+         *ranges = m ? m->nr : 0;
+ }
+@@ -383,6 +486,7 @@ void postcode_map_free(struct postcode_map *m)
+     if (!m)
+         return;
+     free(m->e);
++    free(m->p);
+     free(m->r);
+     free(m);
+ }
+@@ -421,7 +525,7 @@ int postcode_src_refresh(struct postcode_src *s, char *msg, size_t msglen)
+     struct ident id;
+     struct stat st;
+     char err[256], *buf, *real;
+-    size_t len, nc, nr;
++    size_t len, nc, np, nr;
+     int rc;
+ 
+     if (!s)
+@@ -461,11 +565,11 @@ int postcode_src_refresh(struct postcode_src *s, char *msg, size_t msglen)
+ 
+     postcode_map_free(s->map);
+     s->map = m;
+-    postcode_map_stats(m, &nc, &nr);
++    postcode_map_stats(m, &nc, &np, &nr);
+     real = realpath(s->path, NULL);
+-    set_err(msg, msglen, "using %s%s%s (%zu codes, %zu ranges)", s->path,
++    set_err(msg, msglen, "using %s%s%s (%zu codes, %zu patterns, %zu ranges)", s->path,
+             real && strcmp(real, s->path) ? " -> " : "",
+-            real && strcmp(real, s->path) ? real : "", nc, nr);
++            real && strcmp(real, s->path) ? real : "", nc, np, nr);
+     free(real);
+     return PCSRC_LOADED;
+ }
+diff --git a/postcode_map.h b/postcode_map.h
+index e172187..18d74b9 100644
+--- a/postcode_map.h
++++ b/postcode_map.h
+@@ -3,9 +3,17 @@
+  *
+  * File format (see postcode-intel.json / postcode-amd.json):
+  *   { "schema": "early_vga/postcode-map/1",
+- *     "codes":  { "0x10": "PEI core started", ... },
++ *     "codes":  { "0x10": "PEI core started",
++ *                 "0xEFXXXX63": "PSB test passed, part not fused", ... },
+  *     "ranges": [ { "from": "0x30", "to": "0x4F", "text": "PEI phase" }, ... ] }
+- * Lookup: exact "codes" entry first, then the first matching range.
++ * Keys of "codes" are hexadecimal; an 'X' (or 'x') digit means "don't care".
++ * Such a key is kept as value + mask, never converted to a plain number, and
++ * matches if (code & mask) == value.  Digits left of the written ones are 0,
++ * so "0xEFXXXX63" is 32 bits wide and does not match a code above 0xFFFFFFFF.
++ * "ranges" take plain numbers only.
++ * Lookup: exact "codes" entry first, then the matching "codes" key with
++ * don't care digits which has the most fixed digits (equal: the first one in
++ * the file), then the first matching range.
+  * A valid file without any entry is fine: it simply decodes nothing.
+  *
+  * The file is user supplied and, in practice, reached through a symbolic link
+@@ -37,7 +45,9 @@ struct postcode_map *postcode_map_load(const char *path, char *err, size_t errle
+ /* Returns the message, or NULL if the code is unknown.  Valid until free. */
+ const char *postcode_map_lookup(const struct postcode_map *m, uint64_t code);
+ 
+-void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *ranges);
++/* codes: exact entries, patterns: entries with don't care digits */
++void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *patterns,
++                        size_t *ranges);
+ void postcode_map_free(struct postcode_map *m);
+ 
+ /* ---------------------------------------------------------------------- */
+-- 
+2.43.0
+

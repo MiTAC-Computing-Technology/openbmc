@@ -1,0 +1,50 @@
+From 85081ff243fba12e9ae9b1d2a537454bf44dbc71 Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Fri, 18 Sep 2026 00:58:57 +0000
+Subject: [PATCH] schemas: add PEX89000 temperature sensor type
+
+Allow PEX89000 hwmon temperature sensors to select their dynamic I2C bus
+through MuxChannel. A temperature sensor must provide either a fixed Bus or a
+MuxChannel, in addition to its Name, Type, and Address.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ schemas/legacy.json | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+index aefca95..c58bcda 100644
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -669,6 +669,9 @@
+                 "Bus": {
+                     "$ref": "#/$defs/Types/Bus"
+                 },
++                "MuxChannel": {
++                    "$ref": "#/$defs/Types/MuxChannel"
++                },
+                 "EntityId": {
+                     "$ref": "#/$defs/Types/EntityId"
+                 },
+@@ -716,6 +719,7 @@
+                         "MCP9600",
+                         "NCT6779",
+                         "NCT7802",
++                        "PEX89000",
+                         "PT5161L",
+                         "SBTSI",
+                         "SI7020",
+@@ -734,7 +738,9 @@
+                     ]
+                 }
+             },
+-            "required": ["Name", "Type", "Bus", "Address"],
++            "anyOf": [{"required": ["Bus"]},
++                      {"required": ["MuxChannel"]}],
++            "required": ["Name", "Type", "Address"],
+             "type": "object"
+         },
+         "NVME1000": {
+-- 
+2.34.1
+

@@ -1,0 +1,29 @@
+From da08e359fe1b684b4e4313c9c0a6fb3965d835e8 Mon Sep 17 00:00:00 2001
+From: Allen Kang <allen.kang@mitaccomputing.com>
+Date: Tue, 22 Sep 2026 00:00:00 +0000
+Subject: [PATCH] schemas: allow SBRMI DIMM temperature names
+
+Allow PSUSensor configurations to provide platform-specific names for the
+DIMM_TS0/TS1_UMC0..11 labels exported by AMD's SBRMI hwmon driver.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ schemas/legacy.json | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+index c58bcda79..5c9395d2b 100644
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -815,6 +815,9 @@
+                 "(curr|iin|iout|pin|pout|power|temp)(1[0-7]|[1-9])_Name$": {
+                     "$ref": "#/$defs/Types/Name"
+                 },
++                "^DIMM_TS[01]_UMC([0-9]|1[01])_Name$": {
++                    "$ref": "#/$defs/Types/Name"
++                },
+                 "(in|in_voltage)(1[0-7]|[0-9])_Scale$": {
+                     "$ref": "#/$defs/Types/ScaleValue"
+                 },
+-- 
+2.45.2

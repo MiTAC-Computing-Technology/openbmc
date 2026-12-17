@@ -1,0 +1,50 @@
+{
+  "Exposes": [
+    {
+      "Name": "BMC",
+      "Type": "BMC"
+    },
+    {
+      "Name": "PMBus Upstream Port",
+      "Type": "PMBus Upstream Port"
+    },
+    {
+      "Name": "Power Unit Redundancy",
+      "RedundantCount": 1,
+      "Type": "PURedundancy"
+    }
+  ],
+  "Name": "Chassis M2810Z6",
+  "Probe": [
+    "FOUND('Baseboard M810Z6')",
+    "AND",
+    "xyz.openbmc_project.FruDevice({'PRODUCT_PRODUCT_NAME': 'M2810Z6*'})"
+  ],
+  "Type": "Chassis",
+  "xyz.openbmc_project.Inventory.Decorator.Asset": {
+    "Manufacturer": "$PRODUCT_MANUFACTURER",
+    "Model": "$PRODUCT_PRODUCT_NAME",
+    "PartNumber": "$PRODUCT_PART_NUMBER",
+    "SerialNumber": "$PRODUCT_SERIAL_NUMBER"
+  },
+  "xyz.openbmc_project.Inventory.Decorator.AssetTag": {
+    "AssetTag": "$PRODUCT_ASSET_TAG"
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Compatible": {
+    "Names": [
+      "com.mitac.Hardware.Chassis.Model.M810Z6"
+    ]
+  },
+  "xyz.openbmc_project.Inventory.Decorator.Revision": {
+    "Version": "$PRODUCT_VERSION"
+  },
+  "xyz.openbmc_project.Inventory.Item.NetworkInterface": {
+    "MACAddress": "$CHASSIS_INFO_AM1"
+  },
+  "xyz.openbmc_project.Inventory.Item.Chassis": {},
+  "xyz.openbmc_project.Inventory.Item.System": {},
+  "xyz.openbmc_project.Inventory.Decorator.Ipmi": {
+    "EntityId": 23,
+    "EntityInstance": "$BUS"
+  }
+}

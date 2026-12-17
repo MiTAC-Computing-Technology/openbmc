@@ -1,0 +1,142 @@
+[
+  {
+    "Exposes": [
+      {
+        "ConnectsToType": "Fan Upstream Port",
+        "Name": "Fan 1 Downstream Port",
+        "Type": "DownstreamPort",
+        "FanPort": true
+      },
+      {
+        "Name": "Fan_1_SPEED_RPM",
+        "MaxValue": 20130,
+        "MinValue": 0,
+        "Sensors": [
+          "FCB_PDB_Fan_1A_SPEED_RPM",
+          "FCB_PDB_Fan_1B_SPEED_RPM"
+        ],
+        "Thresholds": [
+          {
+            "Direction": "less than",
+            "Name": "lower critical",
+            "Severity": 1,
+            "Value": 1500
+          },
+          {
+            "Direction": "less than",
+            "Name": "lower non critical",
+            "Severity": 0,
+            "Value": 2500
+          }
+        ],
+        "Type": "Minimum",
+        "Units": "RPMS"
+      },
+      {
+        "Name": "Fan_1_PWM_PCT",
+        "MaxValue": 100,
+        "MinValue": 0,
+        "Sensors": [
+          "FCB PDB Pwm_1 PWM_PCT"
+        ],
+        "Type": "Maximum",
+        "Units": "Percent"
+      }
+    ],
+    "Name": "Fan 1",
+    "Probe": [
+      "FOUND('Chassis M2810Z6')"
+    ],
+    "Type": "Fan",
+    "xyz.openbmc_project.Inventory.Decorator.Asset": {
+      "Manufacturer": "Mitac",
+      "Model": "FAN8038",
+      "PartNumber": "TBD"
+    },
+    "xyz.openbmc_project.Inventory.Decorator.LocationCode": {
+      "LocationCode": "Compute Node|Fan 1"
+    },
+    "xyz.openbmc_project.Inventory.Item": {
+      "Present": true
+    },
+    "xyz.openbmc_project.Inventory.Item.Fan": {
+      "HotPluggable": true,
+      "Replaceable": true,
+      "RatedSpeedRPM": 18300,
+      "SpeedPercent": "$FCB_PDB_Pwm_1_PWM_PCT"
+    },
+    "xyz.openbmc_project.Inventory.Item.Fan.Oem": {
+      "SpeedRPM": "$FCB_PDB_Fan_1A_SPEED_RPM"
+    }
+  },
+  {
+    "Exposes": [
+      {
+        "ConnectsToType": "Fan Upstream Port",
+        "Name": "Fan 2 Downstream Port",
+        "Type": "DownstreamPort",
+        "FanPort": true
+      },
+      {
+        "Name": "Fan_2_SPEED_RPM",
+        "MaxValue": 20130,
+        "MinValue": 0,
+        "Sensors": [
+          "FCB_PDB_Fan_2A_SPEED_RPM",
+          "FCB_PDB_Fan_2B_SPEED_RPM"
+        ],
+        "Thresholds": [
+          {
+            "Direction": "less than",
+            "Name": "lower critical",
+            "Severity": 1,
+            "Value": 1500
+          },
+          {
+            "Direction": "less than",
+            "Name": "lower non critical",
+            "Severity": 0,
+            "Value": 2500
+          }
+        ],
+        "Type": "Minimum",
+        "Units": "RPMS"
+      },
+      {
+        "Name": "Fan_2_PWM_PCT",
+        "MaxValue": 100,
+        "MinValue": 0,
+        "Sensors": [
+          "FCB_PDB_Pwm_2_PWM_PCT"
+        ],
+        "Type": "Maximum",
+        "Units": "Percent"
+      }
+    ],
+    "Name": "Fan 2",
+    "Probe": [
+      "FOUND('Chassis M2810Z6')"
+    ],
+    "Type": "Fan",
+    "xyz.openbmc_project.Inventory.Decorator.Asset": {
+      "Manufacturer": "Mitac",
+      "Model": "FAN8038",
+      "PartNumber": "TBD"
+    },
+    "xyz.openbmc_project.Inventory.Decorator.LocationCode": {
+      "LocationCode": "Compute Node|Fan 2"
+    },
+    "xyz.openbmc_project.Inventory.Item": {
+      "Present": true
+    },
+    "xyz.openbmc_project.Inventory.Item.Fan": {
+      "HotPluggable": true,
+      "Replaceable": true,
+      "RatedSpeedRPM": 18300,
+      "SpeedPercent": "$FCB_PDB_Pwm_2_PWM_PCT"
+    },
+    "xyz.openbmc_project.Inventory.Item.Fan.Oem": {
+      "SpeedRPM": "$FCB_PDB_Fan_2A_SPEED_RPM"
+    }
+  }
+]

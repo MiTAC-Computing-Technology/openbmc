@@ -1,0 +1,78 @@
+#!/bin/sh
+# Usage: phosphor-ipmi-net-vlan-restart <add|remove>:<VLAN interface>
+
+log()
+{
+    echo "$*" | systemd-cat -t phosphor-ipmi-net-vlan
+}
+
+event=${1-}
+action=${event%%:*}
+interface=${event#*:}
+
+case "$action" in
+    add|remove)
+        ;;
+    *)
+        log "Ignoring invalid VLAN action: $action"
+        exit 0
+        ;;
+esac
+
+case "$interface" in
+    eth[0-9]*.[0-9]*)
+        ;;
+    *)
+        log "Ignoring invalid VLAN interface: $interface"
+        exit 0
+        ;;
+esac
+
+parent=${interface%%.*}
+vid=${interface#*.}
+parent_id=${parent#eth}
+case "$parent_id" in
+    ''|*[!0-9]*)
+        log "Ignoring invalid parent interface: $parent"
+        exit 0
+        ;;
+esac
+case "$vid" in
+    ''|*[!0-9]*)
+        log "Ignoring invalid VLAN ID in interface: $interface"
+        exit 0
+        ;;
+esac
+
+object="/xyz/openbmc_project/network/${parent}_${vid}"
+attempt=0
+ready=false
+
+# A netdev uevent and its phosphor-network D-Bus object are not atomic.  Wait
+# until both describe the same topology before restarting netipmid.
+while [ "$attempt" -lt 30 ]; do
+    property=$(busctl get-property xyz.openbmc_project.Network "$object" \
+        xyz.openbmc_project.Network.VLAN Id 2>/dev/null) || property=
+
+    if [ "$action" = add ] && [ "$property" = "u $vid" ] && \
+        [ -e "/sys/class/net/$interface" ]; then
+        ready=true
+        break
+    fi
+    if [ "$action" = remove ] && [ -z "$property" ] && \
+        [ ! -e "/sys/class/net/$interface" ]; then
+        ready=true
+        break
+    fi
+
+    attempt=$((attempt + 1))
+    sleep 1
+done
+
+if [ "$ready" != true ]; then
+    log "VLAN topology did not settle after 30 seconds: $action $interface"
+    exit 0
+fi
+
+log "VLAN $interface $action complete; restarting phosphor-ipmi-net@$parent"
+systemctl restart "phosphor-ipmi-net@$parent.service"

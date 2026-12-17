@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Allen Lin" <mingchih.lin@mitaccomputing.com>
+Date: Tue, 27 Oct 2026 15:00:00 +0800
+Subject: [PATCH] externalsensor: remove sensors when their configuration is
+ removed
+
+ExternalSensor only watched PropertiesChanged on its configuration
+interface, so it never learned when Entity Manager removed a
+configuration. The sensor object stayed on D-Bus with a NaN value
+until externalsensor restarted, and IPMI/Redfish kept listing it.
+
+The PLDM NIC configuration is named after the endpoint's MCTP
+NetID/EID. When a NIC is removed, or returns at another EID at runtime,
+Entity Manager removes the old configuration and publishes a new one,
+leaving a stale NIC_<NetID>_<old EID>_* sensor next to the new one.
+
+Match InterfacesRemoved from Entity Manager under the inventory path and
+delete the sensor whose Configuration.ExternalSensor interface was
+removed, as HwmonTempSensor already does. Removing only a Thresholds
+interface keeps the sensor, and the signal from any other sender is
+ignored.
+
+A configuration query that was already in flight can still return the
+removed configuration and would create the sensor again. Give each
+removal made while a query is pending a generation, and skip paths
+removed after the query started; the record is dropped once no query
+is pending.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ src/external/ExternalSensorMain.cpp | 116 +++++++++++++++++++++++++---
+ 1 file changed, 107 insertions(+), 9 deletions(-)
+
+diff --git a/src/external/ExternalSensorMain.cpp b/src/external/ExternalSensorMain.cpp
+index c8b21b4b0..5e48b3509 100644
+--- a/src/external/ExternalSensorMain.cpp
++++ b/src/external/ExternalSensorMain.cpp
+@@ -20,6 +20,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <cstdint>
+ #include <functional>
+ #include <memory>
+ #include <string>
+@@ -59,6 +60,16 @@ static constexpr bool debug = false;
+ 
+ static const char* sensorType = "ExternalSensor";
+ 
++// Configurations removed while a configuration query was in flight. Such a
++// query may still return the configuration from before its removal, so each
++// removal gets a generation and a query ignores paths removed after it started.
++struct RemovedConfigurations
++{
++    uint64_t generation = 0;
++    unsigned pendingQueries = 0;
++    boost::container::flat_map<std::string, uint64_t> paths;
++};
++
+ void updateReaper(
+     boost::container::flat_map<std::string, std::shared_ptr<ExternalSensor>>&
+         sensors,
+@@ -159,17 +170,21 @@ void createSensors(
+     std::shared_ptr<sdbusplus::asio::connection>& dbusConnection,
+     const std::shared_ptr<boost::container::flat_set<std::string>>&
+         sensorsChanged,
+-    boost::asio::steady_timer& reaperTimer)
++    boost::asio::steady_timer& reaperTimer, RemovedConfigurations& removed)
+ {
+     if constexpr (debug)
+     {
+         lg2::error("ExternalSensor considering creating sensors");
+     }
+ 
++    const uint64_t queryGeneration = removed.generation;
++    removed.pendingQueries++;
++
+     auto getter = std::make_shared<GetSensorConfiguration>(
+         dbusConnection,
+-        [&objectServer, &sensors, &dbusConnection, sensorsChanged,
+-         &reaperTimer](const ManagedObjectType& sensorConfigurations) {
++        [&objectServer, &sensors, &dbusConnection, sensorsChanged, &reaperTimer,
++         &removed,
++         queryGeneration](const ManagedObjectType& sensorConfigurations) {
+             bool firstScan = (sensorsChanged == nullptr);
+ 
+             for (const std::pair<sdbusplus::message::object_path, SensorData>&
+@@ -178,6 +193,15 @@ void createSensors(
+                 const std::string& interfacePath = sensor.first.str;
+                 const SensorData& sensorData = sensor.second;
+ 
++                auto removedFound = removed.paths.find(interfacePath);
++                if (removedFound != removed.paths.end() &&
++                    removedFound->second > queryGeneration)
++                {
++                    lg2::info("Ignoring stale configuration for '{PATH}'",
++                              "PATH", interfacePath);
++                    continue;
++                }
++
+                 auto sensorBase =
+                     sensorData.find(configInterfaceName(sensorType));
+                 if (sensorBase == sensorData.end())
+@@ -336,11 +360,66 @@ void createSensors(
+                                sensorName);
+                 }
+             }
++
++            // No query that started before these removals is left.
++            if (--removed.pendingQueries == 0)
++            {
++                removed.paths.clear();
++            }
+         });
+ 
+     getter->getConfiguration(std::vector<std::string>{sensorType});
+ }
+ 
++void interfaceRemoved(
++    sdbusplus::message_t& message,
++    boost::container::flat_map<std::string, std::shared_ptr<ExternalSensor>>&
++        sensors,
++    RemovedConfigurations& removed)
++{
++    if (message.is_method_error())
++    {
++        lg2::error("interfacesRemoved callback method error");
++        return;
++    }
++
++    sdbusplus::message::object_path path;
++    std::vector<std::string> interfaces;
++
++    message.read(path, interfaces);
++
++    // Only removing the xyz.openbmc_project.Configuration.ExternalSensor
++    // interface removes the sensor; removing just a Thresholds interface
++    // does not.
++    if (std::find(interfaces.begin(), interfaces.end(),
++                  configInterfaceName(sensorType)) == interfaces.end())
++    {
++        return;
++    }
++
++    if (removed.pendingQueries != 0)
++    {
++        removed.paths[path.str] = ++removed.generation;
++    }
++
++    // Delete the sensor objects of this configuration. Otherwise a sensor
++    // whose configuration is gone stays on D-Bus with a NaN value.
++    auto sensorIt = sensors.begin();
++    while (sensorIt != sensors.end())
++    {
++        if (sensorIt->second && (sensorIt->second->configurationPath == path))
++        {
++            lg2::info("Removing ExternalSensor '{NAME}', configuration removed",
++                      "NAME", sensorIt->first);
++            sensorIt = sensors.erase(sensorIt);
++        }
++        else
++        {
++            sensorIt++;
++        }
++    }
++}
++
+ int main()
+ {
+     if constexpr (debug)
+@@ -360,16 +439,19 @@ int main()
+     auto sensorsChanged =
+         std::make_shared<boost::container::flat_set<std::string>>();
+     boost::asio::steady_timer reaperTimer(io);
++    RemovedConfigurations removedConfigurations;
+ 
+-    boost::asio::post(io, [&objectServer, &sensors, &systemBus,
+-                           &reaperTimer]() {
+-        createSensors(objectServer, sensors, systemBus, nullptr, reaperTimer);
++    boost::asio::post(io, [&objectServer, &sensors, &systemBus, &reaperTimer,
++                           &removedConfigurations]() {
++        createSensors(objectServer, sensors, systemBus, nullptr, reaperTimer,
++                      removedConfigurations);
+     });
+ 
+     boost::asio::steady_timer filterTimer(io);
+     std::function<void(sdbusplus::message_t&)> eventHandler =
+         [&objectServer, &sensors, &systemBus, &sensorsChanged, &filterTimer,
+-         &reaperTimer](sdbusplus::message_t& message) mutable {
++         &reaperTimer,
++         &removedConfigurations](sdbusplus::message_t& message) mutable {
+             if (message.is_method_error())
+             {
+                 lg2::error("callback method error");
+@@ -389,7 +471,8 @@ int main()
+ 
+             filterTimer.async_wait(
+                 [&objectServer, &sensors, &systemBus, &sensorsChanged,
+-                 &reaperTimer](const boost::system::error_code& ec) mutable {
++                 &reaperTimer, &removedConfigurations](
++                    const boost::system::error_code& ec) mutable {
+                     if (ec != boost::system::errc::success)
+                     {
+                         if (ec != boost::asio::error::operation_aborted)
+@@ -401,7 +484,8 @@ int main()
+                     }
+ 
+                     createSensors(objectServer, sensors, systemBus,
+-                                  sensorsChanged, reaperTimer);
++                                  sensorsChanged, reaperTimer,
++                                  removedConfigurations);
+                 });
+         };
+ 
+@@ -409,6 +493,20 @@ int main()
+         setupPropertiesChangedMatches(
+             *systemBus, std::to_array<const char*>({sensorType}), eventHandler);
+ 
++    // Watch for entity-manager to remove configuration interfaces
++    // so the corresponding sensors can be removed. Only Entity Manager owns
++    // these configurations, so ignore the signal from any other sender.
++    auto ifaceRemovedMatch = std::make_unique<sdbusplus::bus::match_t>(
++        static_cast<sdbusplus::bus_t&>(*systemBus),
++        sdbusplus::bus::match::rules::interfacesRemovedAtPath(
++            std::string(inventoryPath) + "/") +
++            sdbusplus::bus::match::rules::sender(entityManagerName),
++        [&sensors, &removedConfigurations](sdbusplus::message_t& msg) {
++            interfaceRemoved(msg, sensors, removedConfigurations);
++        });
++
++    matches.emplace_back(std::move(ifaceRemovedMatch));
++
+     if constexpr (debug)
+     {
+         lg2::error("ExternalSensor service entering main loop");

@@ -1,0 +1,13 @@
+[Unit]
+Description=PLDM over MCTP NIC discovery and telemetry
+After=network.target
+
+[Service]
+Type=dbus
+BusName=xyz.openbmc_project.PLDMMctpNIC
+ExecStart=/usr/bin/pldm-mctp-nic
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

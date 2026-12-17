@@ -1,0 +1,137 @@
+From: justin.kuo <justin.kuo@mitaccomputing.com>
+Date: Mon, 23 Nov 2026 10:00:00 +0800
+Subject: [PATCH] Add Health interface to virtual sensors
+
+Create Health object for virtual sensors (except fan_pwm) and update it from threshold alarm state.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ virtualSensor.cpp | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ virtualSensor.hpp | 24 ++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/virtualSensor.cpp b/virtualSensor.cpp
+index d7be691..943ffa1 100644
+--- a/virtualSensor.cpp
++++ b/virtualSensor.cpp
+@@ -255,6 +255,13 @@ void VirtualSensor::initVirtualSensor(const Json& sensorConfig,
+         }
+     }
+ 
++    /* Create health interface (fan_pwm sensors are excluded) */
++    if (confDesc.value("SensorType", "") != "fan_pwm")
++    {
++        healthIface = std::make_unique<HealthObject>(bus, objPath.c_str());
++        healthIface->health(HealthState::OK);
++    }
++
+     /* Get expression string */
+     static constexpr auto exprKey = "Expression";
+     if (sensorConfig.contains(exprKey))
+@@ -399,6 +406,14 @@ void VirtualSensor::initVirtualSensor(
+     expression.register_symbol_table(symbols);
+ 
+     createAssociation(objPath, entityPath);
++
++    /* Create health interface (fan_pwm sensors are excluded) */
++    if (sensorType != "fan_pwm")
++    {
++        healthIface = std::make_unique<HealthObject>(bus, objPath.c_str());
++        healthIface->health(HealthState::OK);
++    }
++
+     /* Print all parameters for debug purpose only */
+     printParams(paramMap);
+ }
+@@ -474,6 +489,35 @@ void VirtualSensor::updateVirtualSensor()
+     checkThresholds(val, criticalIface);
+     checkThresholds(val, softShutdownIface);
+     checkThresholds(val, hardShutdownIface);
++
++    updateHealth();
++}
++
++void VirtualSensor::updateHealth()
++{
++    if (!healthIface)
++    {
++        return;
++    }
++
++    bool critical = isThresholdAlarmActive(criticalIface) ||
++                    isThresholdAlarmActive(softShutdownIface) ||
++                    isThresholdAlarmActive(hardShutdownIface);
++    bool warning = isThresholdAlarmActive(warningIface) ||
++                   isThresholdAlarmActive(perfLossIface);
++
++    if (critical)
++    {
++        healthIface->health(HealthState::Critical);
++    }
++    else if (warning)
++    {
++        healthIface->health(HealthState::Warning);
++    }
++    else
++    {
++        healthIface->health(HealthState::OK);
++    }
+ }
+ 
+ void VirtualSensor::createThresholds(const Json& threshold,
+diff --git a/virtualSensor.hpp b/virtualSensor.hpp
+index aed1b3e..abbc091 100644
+--- a/virtualSensor.hpp
++++ b/virtualSensor.hpp
+@@ -9,6 +9,7 @@
+ #include <sdbusplus/bus.hpp>
+ #include <xyz/openbmc_project/Association/Definitions/server.hpp>
+ #include <xyz/openbmc_project/Sensor/Value/server.hpp>
++#include <xyz/openbmc_project/State/Decorator/Health/server.hpp>
+ 
+ #include <map>
+ #include <string>
+@@ -41,6 +42,11 @@ using AssociationIface =
+     sdbusplus::xyz::openbmc_project::Association::server::Definitions;
+ using AssociationObject = ServerObject<AssociationIface>;
+ 
++using HealthIface =
++    sdbusplus::xyz::openbmc_project::State::Decorator::server::Health;
++using HealthObject = ServerObject<HealthIface>;
++using HealthState = HealthIface::HealthState;
++
+ class SensorParam
+ {
+   public:
+@@ -173,6 +179,9 @@ class VirtualSensor : public ValueObject
+     /** @brief The association interface object */
+     std::unique_ptr<AssociationObject> associationIface;
+ 
++    /** @brief The health interface object */
++    std::unique_ptr<HealthObject> healthIface;
++
+     static FuncMaxIgnoreNaN<double> funcMaxIgnoreNaN;
+     static FuncSumIgnoreNaN<double> funcSumIgnoreNaN;
+     static FuncIfNan<double> funcIfNan;
+@@ -255,6 +264,21 @@ class VirtualSensor : public ValueObject
+         }
+     }
+ 
++    /** @brief Check if threshold alarm is active */
++    template <typename T>
++    bool isThresholdAlarmActive(const T& threshold)
++    {
++        if (!threshold)
++        {
++            return false;
++        }
++
++        return threshold->alarmHigh() || threshold->alarmLow();
++    }
++
++    /** @brief Update Health property */
++    void updateHealth();
++
+     /** @brief Create Association from entityPath*/
+     void createAssociation(const std::string& objPath,
+                            const std::string& entityPath);

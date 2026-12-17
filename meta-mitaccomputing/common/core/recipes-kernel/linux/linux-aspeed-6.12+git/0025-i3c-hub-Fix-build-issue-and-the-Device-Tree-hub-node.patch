@@ -1,0 +1,235 @@
+From 74503cc5fdbc5621a9b47fc939d16bc00ec34e8f Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Fri, 16 Oct 2026 04:59:51 +0000
+Subject: [PATCH 4/6] i3c: hub: Fix build issue and the Device Tree hub node
+ matching and child iteration
+
+The existing i3c_hub_get_dt_hub_node() function relied on a custom loop
+with of_get_child_by_name(), which incorrectly constrained DT node
+traversal and failed when matching I3C hub nodes under the parent node.
+
+Replace the custom traversal with for_each_child_of_node() to correctly
+iterate over all child DT nodes. Additionally, enforce mandatory check
+validation for 'id-csel' and 'id-cp1' properties to ensure accurate
+hardware-to-DT matching.
+
+* Example on M2810Z6:
+
+```
+[    4.039673] i3c 14c2c000.i3c12: Master Mode
+[    4.044355] i3c 14c2c000.i3c12: core rate = 250000000 core period = 4 ns
+[    4.051865] i3c 14c2c000.i3c12: 1 DMA rings available
+[    4.057516] i3c 14c2c000.i3c12: Ring 0 at offset 0x830
+[    4.063672] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cd6eeb300d (VID: 0x04cd)
+[    4.073102] i3c 14c2c000.i3c12: resp status = 5
+[    4.078233] i3c 14c2c000.i3c12: resp status = 5
+[    4.083601] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cdae045b15 (VID: 0x04cd)
+[    4.093021] i3c 14c2c000.i3c12: resp status = 5
+[    4.098451] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cdd2045b15 (VID: 0x04cd)
+[    4.108231] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cddadd3009 (VID: 0x04cd)
+[    4.117936] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cddf927e09 (VID: 0x04cd)
+[    4.129246] i3c-hub 4-4cd1a31f914: Node NOT matched
+[    4.134717] i3c-hub 4-4cd1a31f914: No DT entry - running with hardware defaults.
+[    4.143167] i3c-hub 4-4cd1a31f914: I3C Hub device 8912
+[    4.149781] i3c-hub 12-4cd6eeb300d: Found I3C Hub node from DT: /soc@14000000/i3c12@14c2c000/hub@0,4CC00000013
+[    4.160986] i3c-hub 12-4cd6eeb300d: Node matching:pin:<1, 3, -2>, dt:<1, 3, -1>
+[    4.169155] i3c-hub 12-4cd6eeb300d: Node matched:hub@0,4CC00000013
+[    4.176246] i3c-hub 12-4cd6eeb300d: I3C Hub device 4712
+[    4.183782] i3c-hub 12-4cdae045b15: Found I3C Hub node from DT: /soc@14000000/i3c12@14c2c000/hub@0,4CC00000001
+[    4.194992] i3c-hub 12-4cdae045b15: Node matching:pin:<0, 0, -2>, dt:<0, 0, -1>
+[    4.203170] i3c-hub 12-4cdae045b15: Node matched:hub@0,4CC00000001
+[    4.210265] i3c-hub 12-4cdae045b15: I3C Hub device 8712
+[    4.217944] i3c-hub 12-4cdd2045b15: Found I3C Hub node from DT: /soc@14000000/i3c12@14c2c000/hub@0,4CC00000002
+[    4.229142] i3c-hub 12-4cdd2045b15: Node matching:pin:<0, 1, -2>, dt:<0, 1, -1>
+[    4.237311] i3c-hub 12-4cdd2045b15: Node matched:hub@0,4CC00000002
+[    4.244404] i3c-hub 12-4cdd2045b15: I3C Hub device 8712
+[    4.252043] i3c-hub 12-4cddadd3009: Found I3C Hub node from DT: /soc@14000000/i3c12@14c2c000/hub@0,4CC00000012
+[    4.263273] i3c-hub 12-4cddadd3009: Node matching:pin:<1, 2, -2>, dt:<1, 2, -1>
+[    4.277315] i3c-hub 12-4cddadd3009: Node matched:hub@0,4CC00000012
+[    4.284707] i3c-hub 12-4cddadd3009: I3C Hub device 4712
+[    4.298601] i3c-hub 12-4cddf927e09: Found I3C Hub node from DT: /soc@14000000/i3c12@14c2c000/hub@0,4CC00000003
+[    4.313748] i3c-hub 12-4cddf927e09: Node matching:pin:<0, 3, -2>, dt:<0, 3, -1>
+[    4.328037] i3c-hub 12-4cddf927e09: Node matched:hub@0,4CC00000003
+[    4.328250] i3c-hub 12-4cddf927e09: I3C Hub device 4712
+```
+
+i3c: mipi-i3c-hci: Improve driver diagnostic messages
+
+Add informative debug messages in core initialization and DMA transfer
+completion handling to simplify runtime hardware status tracking and error
+diagnosis.
+
+* Example on M2810Z6.
+
+```
+[    4.039673] i3c 14c2c000.i3c12: Master Mode
+[    4.044355] i3c 14c2c000.i3c12: core rate = 250000000 core period = 4 ns
+[    4.051865] i3c 14c2c000.i3c12: 1 DMA rings available
+[    4.057516] i3c 14c2c000.i3c12: Ring 0 at offset 0x830
+[    4.063672] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cd6eeb300d (VID: 0x04cd)
+[    4.073102] i3c 14c2c000.i3c12: resp status = 5
+[    4.078233] i3c 14c2c000.i3c12: resp status = 5
+[    4.083601] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cdae045b15 (VID: 0x04cd)
+[    4.093021] i3c 14c2c000.i3c12: resp status = 5
+[    4.098451] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cdd2045b15 (VID: 0x04cd)
+[    4.108231] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cddadd3009 (VID: 0x04cd)
+[    4.117936] i3c 14c2c000.i3c12: ENTDAA: Discovered Target PID = 04cddf927e09 (VID: 0x04cd)
+```
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ drivers/i3c/i3c-hub.c                  | 44 ++++++++++++--------------
+ drivers/i3c/i3c-mux-imx3102.c          |  6 ++--
+ drivers/i3c/master/mipi-i3c-hci/core.c | 30 ++++++++++++++++--
+ 3 files changed, 51 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/i3c/i3c-hub.c b/drivers/i3c/i3c-hub.c
+index 748664ea3e25..76945a2919cb 100644
+--- a/drivers/i3c/i3c-hub.c
++++ b/drivers/i3c/i3c-hub.c
+@@ -1998,10 +1998,10 @@ static void free_used_node_list(void)
+ 
+ static struct device_node *i3c_hub_get_dt_hub_node(struct i3c_hub *hub)
+ {
+-	struct device_node *node = hub->i3cdev->dev.parent->of_node;
++	struct device_node *parent = hub->i3cdev->dev.parent->of_node;
+ 	struct device_node *matched_node = NULL;
+ 	int max_ids_matched;
+-	struct device_node *hub_node, *from;
++	struct device_node *hub_node, *child;
+ 	int node_ids_matched;
+ 	u8 dcr;
+ 	u32 id_csel, id_cp1, id_tpx;
+@@ -2010,38 +2010,34 @@ static struct device_node *i3c_hub_get_dt_hub_node(struct i3c_hub *hub)
+ 	max_ids_matched = 0;
+ 
+ 	hub_node = NULL;
+-	from = node;
+-	while (1) {
+-		hub_node = of_get_child_by_name(from, "hub");
+-		if (!hub_node)
+-			break;
+-		from = hub_node;
+ 
+-		ret = of_property_read_u8(hub_node, "dcr", &dcr);
++	for_each_child_of_node(parent, child) {
++		ret = of_property_read_u8(child, "dcr", &dcr);
+ 		if (ret || dcr != I3C_DCR_HUB)
+ 			continue;
+ 
+-		from = hub_node;
+-
+-		if (is_node_used(hub_node))
+-			continue;
++		hub_node = child;
+ 
+-		node_ids_matched = 1;
++		// id-csel and id-cp1 is mandatory
+ 		ret = of_property_read_u32(hub_node, "id-csel", &id_csel);
+-		if (ret == 0 && id_csel == (u32)hub->hub_pin_sel_id)
+-			node_ids_matched += 1;
+-
++		if (ret != 0)
++			continue;
+ 		ret = of_property_read_u32(hub_node, "id-cp1", &id_cp1);
+-		if (ret == 0 && id_cp1 == (u32)hub->hub_pin_cp1_id)
+-			node_ids_matched += 1;
+-
++		if (ret != 0)
++			continue;
+ 		ret = of_property_read_u32(hub_node, "id-tpx", &id_tpx);
+-		if (ret == 0 && id_tpx == (u32)hub->hub_pin_tpx_id)
+-			node_ids_matched += 1;
+ 
+-		if (node_ids_matched > max_ids_matched) {
++		/*
++		dev_info(&hub->i3cdev->dev, "Hub dt:<%d, %d, %d>\n",
++			 id_csel, id_cp1, id_tpx);
++		*/
++
++		if ((id_csel == (u32)hub->hub_pin_sel_id) &&
++			(id_cp1 == (u32)hub->hub_pin_cp1_id) &&
++			(!is_node_used(hub_node))) {
++			dev_info(&hub->i3cdev->dev, "Found I3C Hub node: %pOF\n", hub_node);
+ 			matched_node = hub_node;
+-			max_ids_matched = node_ids_matched;
++			break;
+ 		}
+ 	}
+ 
+diff --git a/drivers/i3c/i3c-mux-imx3102.c b/drivers/i3c/i3c-mux-imx3102.c
+index 3204ac02539b..6647656c9ca4 100644
+--- a/drivers/i3c/i3c-mux-imx3102.c
++++ b/drivers/i3c/i3c-mux-imx3102.c
+@@ -51,7 +51,7 @@ struct imx3102 {
+ };
+ 
+ static ssize_t i3c_mux_imx3102_query(struct file *filp, struct kobject *kobj,
+-				     const struct bin_attribute *attr,
++				     struct bin_attribute *attr,
+ 				     char *buf, loff_t pos, size_t count)
+ {
+ 	struct imx3102 *imx3102;
+@@ -77,7 +77,7 @@ static ssize_t i3c_mux_imx3102_query(struct file *filp, struct kobject *kobj,
+ /* write whatever value to imx3102-mux to release the ownership */
+ static ssize_t i3c_mux_imx3102_release_chan(struct file *filp,
+ 					    struct kobject *kobj,
+-					    const struct bin_attribute *attr,
++					    struct bin_attribute *attr,
+ 					    char *buf, loff_t pos, size_t count)
+ {
+ 	struct imx3102 *imx3102;
+@@ -108,7 +108,7 @@ static ssize_t i3c_mux_imx3102_release_chan(struct file *filp,
+ 
+ static ssize_t i3c_mux_imx3102_bus_reinit(struct file *filp,
+ 					  struct kobject *kobj,
+-					  const struct bin_attribute *attr,
++					  struct bin_attribute *attr,
+ 					  char *buf, loff_t pos, size_t count)
+ {
+ 	struct imx3102 *imx3102;
+diff --git a/drivers/i3c/master/mipi-i3c-hci/core.c b/drivers/i3c/master/mipi-i3c-hci/core.c
+index cc05518010ec..d67dc80e6a06 100644
+--- a/drivers/i3c/master/mipi-i3c-hci/core.c
++++ b/drivers/i3c/master/mipi-i3c-hci/core.c
+@@ -647,9 +647,35 @@ static int i3c_hci_send_ccc_cmd(struct i3c_master_controller *m,
+ 		}
+ 	}
+ 
+-	if (ccc->rnw)
+-		dev_dbg(&hci->master.dev, "got: %*ph",
++	if (ccc->rnw) {
++		dev_info(&hci->master.dev, "got: %*ph",
+ 			ccc->dests[0].payload.len, ccc->dests[0].payload.data);
++        switch (ccc->id) {
++        case 0x8d:
++            if (ccc->dests[0].payload.len >= 6) {
++                u8 *pid = ccc->dests[0].payload.data;
++
++                dev_info(&hci->master.dev,
++                    "ENTDAA: Discovered Target PID = %02x%02x%02x%02x%02x%02x (VID: 0x%04x)\n",
++                    pid[0], pid[1], pid[2], pid[3], pid[4], pid[5],
++                    (pid[0] << 8) | pid[1]);
++            } else {
++                dev_info(&hci->master.dev, "ENTDAA: Raw Payload (%d bytes) = %*ph\n",
++                    ccc->dests[0].payload.len,
++                    ccc->dests[0].payload.len,
++                    ccc->dests[0].payload.data);
++            }
++            break;
++        case 0x8c:
++            dev_info(&hci->master.dev, "SETNEWDA: %*ph",
++                ccc->dests[0].payload.len, ccc->dests[0].payload.data);
++            break;
++        case 0x8b:
++            dev_info(&hci->master.dev, "GETSTATUS: %*ph",
++                ccc->dests[0].payload.len, ccc->dests[0].payload.data);
++            break;
++        }
++    }
+ 
+ out:
+ 	hci_free_xfer(xfer, nxfers);
+-- 
+2.43.0
+

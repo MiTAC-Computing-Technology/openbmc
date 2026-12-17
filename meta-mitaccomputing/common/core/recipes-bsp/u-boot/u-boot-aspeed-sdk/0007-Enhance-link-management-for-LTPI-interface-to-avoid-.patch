@@ -1,0 +1,515 @@
+From 725218b1c766d1c4bf51dd36aee8585c39c6f77a Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Thu, 1 Oct 2026 03:30:35 +0000
+Subject: [PATCH 1/1] Enhance link management for LTPI interface to avoid handshaking issue.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ board/aspeed/evb_ast2700/evb_ast2700.c | 471 +++++++++++++++++++++++++
+ 1 file changed, 471 insertions(+)
+
+diff --git a/board/aspeed/evb_ast2700/evb_ast2700.c b/board/aspeed/evb_ast2700/evb_ast2700.c
+index 27764dcc5f..b3c1ef4d41 100644
+--- a/board/aspeed/evb_ast2700/evb_ast2700.c
++++ b/board/aspeed/evb_ast2700/evb_ast2700.c
+@@ -4,12 +4,102 @@
+  */
+ 
+ #include <common.h>
++#include <command.h>
+ #include <env.h>
+ #include <asm/arch/platform.h>
+ #include <asm/io.h>
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include "aspeed/ltpi/ltpi_ctrl.h"
+ #define DEFAULT_SGPIO_BYTES 10
+ #define MAX_SGPIO_BYTES 16
+ 
++#define ASPEED_LTPI0_BASE		0x14c34000
++#define ASPEED_LTPI1_BASE		0x14c35000
++typedef union {
++    uint64_t raw_u64;
++    uint32_t raw_u32[2]; // raw_u32[0]: Byte 0-3, raw_u32[1]: Byte 4-7
++    uint8_t  raw[8];
++
++    struct {
++        /* Byte 0: Supported Channels */
++        uint8_t gpio_channel_supp    : 1; // Bit 0
++        uint8_t i2c_smbus_supp       : 1; // Bit 1
++        uint8_t uart_supp            : 1; // Bit 2
++        uint8_t data_supp            : 1; // Bit 3
++        uint8_t oem_supp             : 1; // Bit 4
++        uint8_t reserved_b0          : 3; // Bit 7:5
++
++        /* Byte 1 & 2: GPIO Channel Capabilities */
++        uint8_t nl_gpios_low;             // Byte 1: Number of NL GPIOs [7:0]
++        uint8_t nl_gpios_high        : 2; // Byte 2: Number of NL GPIOs [9:8] (Bit 1:0)
++        uint8_t reserved_b2          : 6; // Byte 2: Reserved (Bit 7:2)
++
++        /* Byte 3: I2C Channel Capabilities (Enable) */
++        uint8_t i2c_smbus0_en        : 1; // Bit 0
++        uint8_t i2c_smbus1_en        : 1; // Bit 1
++        uint8_t i2c_smbus2_en        : 1; // Bit 2
++        uint8_t i2c_smbus3_en        : 1; // Bit 3
++        uint8_t i2c_smbus4_en        : 1; // Bit 4
++        uint8_t i2c_smbus5_en        : 1; // Bit 5
++        uint8_t echo_support         : 1; // Bit 6 (Always set to 1 if I2C/SMBus Channel is Supported)
++        uint8_t reserved_b3          : 1; // Bit 7
++
++        /* Byte 4: I2C Speed Control */
++        uint8_t i2c_smbus0_speed     : 1; // Bit 0 (0: 100kHz, 1: 400kHz)
++        uint8_t i2c_smbus1_speed     : 1; // Bit 1
++        uint8_t i2c_smbus2_speed     : 1; // Bit 2
++        uint8_t i2c_smbus3_speed     : 1; // Bit 3
++        uint8_t i2c_smbus4_speed     : 1; // Bit 4
++        uint8_t i2c_smbus5_speed     : 1; // Bit 5
++        uint8_t reserved_b4          : 2; // Bit 7:6
++
++        /* Byte 5: UART Channel Capabilities */
++        uint8_t uart_max_baud_rate   : 4; // Bit 3:0 (Max Baud Rate as defined in Table 27)
++        uint8_t uart_flow_control    : 1; // Bit 4
++        uint8_t uart0_en             : 1; // Bit 5
++        uint8_t uart1_en             : 1; // Bit 6
++        uint8_t reserved_b5          : 1; // Bit 7
++
++        /* Byte 6 & 7: OEM Capabilities */
++        uint8_t oem_cap_low;              // Byte 6
++        uint8_t oem_cap_high;             // Byte 7
++    } __attribute__((packed)) fields;
++} __attribute__((packed)) ltpi_capabilities_t;
++
++static inline uint16_t ltpi_get_num_nl_gpios(const ltpi_capabilities_t *cap) {
++    return (uint16_t)cap->fields.nl_gpios_low | ((uint16_t)cap->fields.nl_gpios_high << 8);
++}
++
++static inline bool ltpi_is_i2c_channel_enabled(const ltpi_capabilities_t *cap, uint8_t ch_idx) {
++    if (ch_idx > 5) return false;
++    return (cap->raw[3] & (1U << ch_idx)) != 0;
++}
++
++struct reg_desc {
++    uint32_t offset;
++    const char *name;
++};
++
++static const struct reg_desc ltpi_err_regs[] = {
++    { LTPI_LINK_ALIGN_ERR_CNT, "LTPI Link Alignment Error Counter" },
++    { LTPI_LINK_LOST_ERR_CNT,  "LTPI Link Lost Error Counter" },
++    { LTPI_CRC_ERR_CNT,        "LTPI CRC Error Counter" },
++    { LTPI_UNKNOWN_COMMA_ERR_CNT,        "LTPI Unknown Comma Error Counter" },
++    { LTPI_LINK_SP_TO_ERR_CNT,        "LTPI Link Speed Timeout Error Counter" },
++    { LTPI_CON_ACC_TO_ERR_CNT,        "LTPI Link Configure/Accept Timeout Counter" },
++};
++
++void dump_non_zero_errors(u32 base) {
++    for (size_t i = 0; i < sizeof(ltpi_err_regs)/sizeof(ltpi_err_regs[0]); i++) {
++        uint32_t val = readl((void*) base + ltpi_err_regs[i].offset);
++        if (val != 0) {
++            printf("Offset 0x%03X %s: 0x%08X\n",
++                   ltpi_err_regs[i].offset, ltpi_err_regs[i].name, val);
++        }
++    }
++}
++
+ static void __maybe_unused disable_abr_wdt(void)
+ {
+ 	printf("TODO: %s for AST2700.\n", __func__);
+@@ -35,6 +125,381 @@ static void __maybe_unused espi_init(void)
+ 	printf("TODO: %s for AST2700.\n", __func__);
+ }
+ 
++const char *get_ltpi_state_name(u32 state)
++{
++    switch (state) {
++    case 0x0: return "Link Detect";
++    case 0x1: return "Link Speed";
++    case 0x2: return "Advertise";
++    case 0x3: return "Configuration/Accept";
++    case 0x4: return "Operational";
++    default:  return "Reserved/Unknown";
++    }
++}
++
++const char *get_ltpi_link_speed(u32 speed)
++{
++    switch (speed) {
++    case 0x0: return "Base Freq x1";
++    case 0x1: return "Base Freq x2";
++    case 0x2: return "Base Freq x3";
++    case 0x3: return "Base Freq x4";
++    case 0x4: return "Base Freq x6";
++    case 0x5: return "Base Freq x8";
++    case 0x6: return "Base Freq x10";
++    case 0x7: return "Base Freq x12";
++    case 0x8: return "Base Freq x16";
++    case 0x9: return "Base Freq x24";
++    case 0xa: return "Base Freq x32";
++    case 0xb: return "Base Freq x40";
++    case 0xc: return "Base Freq x48";
++    default:  return "Reserved/Unknown";
++    }
++}
++
++void print_supported_channels(const ltpi_capabilities_t *cap) {
++    struct {
++        const char *name;
++        bool supported;
++    } channels[] = {
++        { "GPIO",      cap->fields.gpio_channel_supp },
++        { "I2C/SMBus", cap->fields.i2c_smbus_supp },
++        { "UART",      cap->fields.uart_supp },
++        { "Data",      cap->fields.data_supp },
++        { "OEM",       cap->fields.oem_supp },
++    };
++
++    printf("Supported Channels: ");
++
++    bool first = true;
++    for (size_t i = 0; i < sizeof(channels) / sizeof(channels[0]); i++) {
++        if (channels[i].supported) {
++            printf("%s%s", first ? "" : ", ", channels[i].name);
++            first = false;
++        }
++    }
++
++    if (first) {
++        printf("None");
++    }
++    printf("\n");
++}
++
++void print_nl_gpios(const ltpi_capabilities_t *cap) {
++    if (!cap->fields.gpio_channel_supp) {
++        printf("NL GPIOs: Not Supported\n");
++        return;
++    }
++
++    uint16_t num_nl_gpios = (uint16_t)cap->fields.nl_gpios_low |
++                            ((uint16_t)cap->fields.nl_gpios_high << 8);
++
++    printf("NL GPIOs: %u (0x%03X)\n", num_nl_gpios, num_nl_gpios);
++}
++
++void print_i2c_smbus_capabilities(const ltpi_capabilities_t *cap) {
++    if (!cap->fields.i2c_smbus_supp) {
++        printf("I2C/SMBus Channel: Not Supported\n");
++        return;
++    }
++
++    printf("I2C/SMBus Capabilities:\n");
++    printf("  +---------+---------+----------+\n");
++    printf("  | Channel | Status  | Speed    |\n");
++    printf("  +---------+---------+----------+\n");
++
++    uint8_t en_bits    = cap->raw[3] & 0x3F; // Byte 3: Bit [5:0]
++    uint8_t speed_bits = cap->raw[4] & 0x3F; // Byte 4: Bit [5:0]
++
++    for (int i = 0; i < 6; i++) {
++        bool is_enabled = (en_bits >> i) & 1;
++        bool is_400k   = (speed_bits >> i) & 1;
++
++        if (is_enabled) {
++            printf("  | I2C/SMB%-1d| Enabled | %-8s |\n", i, is_400k ? "400 kHz" : "100 kHz");
++        } else {
++            printf("  | I2C/SMB%-1d| Disabled| N/A      |\n", i);
++        }
++    }
++    printf("  +---------+---------+----------+\n");
++}
++
++static const uint32_t uart_baud_rate_tbl[16] = {
++    [0x0] = 300,
++    [0x1] = 600,
++    [0x2] = 1200,
++    [0x3] = 1800,
++    [0x4] = 2400,
++    [0x5] = 4800,
++    [0x6] = 9600,
++    [0x7] = 19200,
++    [0x8] = 38400,
++    [0x9] = 57600,
++    [0xa] = 115200,
++    [0xb] = 230400,
++    [0xc] = 460800,
++    [0xd] = 576000,
++    [0xe] = 921600,
++};
++
++void print_uart_capabilities(const ltpi_capabilities_t *cap) {
++    if (!cap->fields.uart_supp) {
++        printf("UART Channel: Not Supported\n");
++        return;
++    }
++
++    uint8_t baud_code = cap->fields.uart_max_baud_rate;
++    uint32_t baud_rate = (baud_code < 16) ? uart_baud_rate_tbl[baud_code] : 0;
++
++    printf("UART Capabilities:\n");
++    printf("  Flow Control : %s\n", cap->fields.uart_flow_control ? "Enabled" : "Disabled");
++    if (baud_rate > 0) {
++        printf("  Max BaudRate : %u bps (Code: 0x%X)\n", baud_rate, baud_code);
++    } else {
++        printf("  Max BaudRate : Code 0x%X (Table 27)\n", baud_code);
++    }
++
++    printf("  +---------+----------+\n");
++    printf("  | Port    | Status   |\n");
++    printf("  +---------+----------+\n");
++    printf("  | UART0   | %-9s|\n", cap->fields.uart0_en ? "Enabled" : "Disabled");
++    printf("  | UART1   | %-9s|\n", cap->fields.uart1_en ? "Enabled" : "Disabled");
++    printf("  +---------+----------+\n");
++}
++
++void dump_ltpi_ad_cap(const u32 reg_low, const u32 reg_high)
++{
++    printf("Reg Low: 0x%08X \n", reg_low);
++    printf("Reg High: 0x%08X \n", reg_high);
++
++    ltpi_capabilities_t cap;
++    cap.raw_u32[0] = reg_low;
++    cap.raw_u32[1] = reg_high;
++    bool has_gpio = cap.fields.gpio_channel_supp;
++    bool has_i2c = cap.fields.i2c_smbus_supp;
++    bool has_uart = cap.fields.uart_supp;
++
++    print_supported_channels(&cap);
++    if (has_gpio) print_nl_gpios(&cap);
++    if (has_i2c) print_i2c_smbus_capabilities(&cap);
++    if (has_uart) print_uart_capabilities(&cap);
++}
++
++void compare_ltpi_capabilities(const u8 ltpi_index) {
++    u32 ltpi_base_addr;
++    if (ltpi_index == 0)
++    {
++        ltpi_base_addr = ASPEED_LTPI0_BASE;
++    }
++    else if (ltpi_index == 1)
++    {
++        ltpi_base_addr = ASPEED_LTPI1_BASE;
++    }
++    else
++    {
++        printf("ERROR: LTPI index shall less than 2.\n");
++        return;
++    }
++
++    const u32 ltpi_link_st = readl((void *)ltpi_base_addr + LTPI_LINK_ST);
++    const u32 local_st  = FIELD_GET(REG_LTPI_LINK_ST_LOCAL, ltpi_link_st);
++    const u32 remote_st = FIELD_GET(REG_LTPI_LINK_ST_REMOTE, ltpi_link_st);
++    const u32 link_speed = FIELD_GET(REG_LTPI_LINK_SPEED, ltpi_link_st);
++    const u32 ltpi_cap_local = readl((void *)ltpi_base_addr + LTPI_CAP_LOCAL);
++    const u32 ltpi_cap_remote = readl((void *)ltpi_base_addr + LTPI_CAP_REMOTE);
++
++    const uint8_t local_ver_maj  = (ltpi_cap_local >> 4) & 0x0F;
++    const uint8_t local_ver_min  = ltpi_cap_local & 0x0F;
++    const uint8_t remote_ver_maj = (ltpi_cap_remote >> 4) & 0x0F;
++    const uint8_t remote_ver_min = ltpi_cap_remote & 0x0F;
++    char local_ver_str[16], remote_ver_str[16];
++    snprintf(local_ver_str, sizeof(local_ver_str), "v%u.%u", local_ver_maj, local_ver_min);
++    snprintf(remote_ver_str, sizeof(remote_ver_str), "v%u.%u", remote_ver_maj, remote_ver_min);
++
++    const uint16_t local_speed   = (ltpi_cap_local >> 8) & 0xFFFF;
++    const uint16_t remote_speed  = (ltpi_cap_remote >> 8) & 0xFFFF;
++
++    const bool local_ddr  = (local_speed & (1U << 15)) != 0;
++    const bool remote_ddr = (remote_speed & (1U << 15)) != 0;
++
++
++    printf("========== Remote & Local LTPI Capabilities ================\n");
++    printf("| Parameter              | Local (SCM)    | Remote (HPM)   |\n");
++    printf("+------------------------+----------------+----------------+\n");
++
++    printf("| LTPI State             | %-14s | %-14s |\n", get_ltpi_state_name(local_st), get_ltpi_state_name(remote_st));
++    printf("| LTPI Capability Raw    | 0x%08X     | 0x%08X     |\n", ltpi_cap_local, ltpi_cap_remote);
++    printf("| LTPI Version           | %-14s | %-14s |\n", local_ver_str, remote_ver_str);
++    printf("| Data Rate Mode         | %-14s | %-14s |\n",
++           local_ddr ? "DDR" : "SDR",
++           remote_ddr ? "DDR" : "SDR");
++    printf("| Speed Mask (16-bit)    | 0x%04X         | 0x%04X         |\n", local_speed, remote_speed);
++    printf("+------------------------+----------------+----------------+\n");
++    if (local_speed != remote_speed) {
++        static const struct {
++            const char *name;
++            uint16_t mask;
++        } freq_tbl[] = {
++            { "25MHz (x1)",   1U << 0 },
++            { "50MHz (x2)",   1U << 1 },
++            { "75MHz (x3)",   1U << 2 },
++            { "100MHz (x4)",  1U << 3 },
++            { "150MHz (x6)",  1U << 4 },
++            { "200MHz (x8)",  1U << 5 },
++            { "250MHz (x10)", 1U << 6 },
++            { "300MHz (x12)", 1U << 7 },
++            { "400MHz (x16)", 1U << 8 },
++            { "600MHz (x24)", 1U << 9 },
++            { "800MHz (x32)", 1U << 10 },
++            { "1GHz (x40)",   1U << 11 },
++            { "1.2GHz (x48)",   1U << 12 },
++        };
++
++        printf("\nLTPI Link Speed : 0x%X (%s)\n", link_speed, get_ltpi_link_speed(link_speed));
++        printf("Matched Frequency:\n");
++        for (size_t i = 0; i < sizeof(freq_tbl)/sizeof(freq_tbl[0]); i++) {
++            bool l_supp = (local_speed & freq_tbl[i].mask) != 0;
++            bool r_supp = (remote_speed & freq_tbl[i].mask) != 0;
++
++            if ((l_supp == r_supp) && (l_supp == true)){
++                printf("  - %-12s\n", freq_tbl[i].name);
++            }
++        }
++    }
++}
++
++void dump_ltpi_0x05c_raw(uint32_t val) {
++    uint8_t ad_align_to       = (val >> 24) & 0x0F; // Bit 27:24 (4 bits)
++    uint8_t link_lost_op      = (val >> 16) & 0xFF; // Bit 23:16 (8 bits)
++    uint8_t link_lost_con_acc = (val >> 8)  & 0xFF; // Bit 15:8  (8 bits)
++    uint8_t link_lost_ad      = val & 0xFF;         // Bit 7:0   (8 bits)
++
++    printf("Offset 0x05C Raw Value: 0x%08X\n", val);
++    printf("  - AD Align Timeout Cnt (27:24) : %u\n", ad_align_to);
++    printf("  - Link Lost (Operational) (23:16): %u\n", link_lost_op);
++    printf("  - Link Lost (Config/Accept)(15:8): %u\n", link_lost_con_acc);
++    printf("  - Link Lost (Advertise)   (7:0)  : %u\n", link_lost_ad);
++}
++
++void dump_ltpi_0x060_raw(uint32_t val) {
++    uint8_t op_cnt      = (val >> 16) & 0xFF; // Bit 23:16
++    uint8_t con_acc_cnt = (val >> 8)  & 0xFF; // Bit 15:8
++    uint8_t ad_cnt      = val & 0xFF;         // Bit 7:0
++
++    printf("Offset 0x060 Raw Value: 0x%08X\n", val);
++    printf("  - Operational State Unexpected Frame Cnt   (23:16): %u\n", op_cnt);
++    printf("  - Config/Accept State Unexpected Frame Cnt (15:8) : %u\n", con_acc_cnt);
++    printf("  - Advertise State Unexpected Frame Cnt     (7:0)  : %u\n", ad_cnt);
++}
++
++void dump_ltpi_0x064_raw(uint32_t val) {
++    uint8_t cap_err_cnt     = (val >> 16) & 0x0F; // Bit 19:16 (4 bits)
++    uint8_t unknown_com_cnt = (val >> 8)  & 0xFF; // Bit 15:8  (8 bits)
++    uint8_t unknown_ad_cnt  = val & 0xFF;         // Bit 7:0   (8 bits)
++
++    printf("Offset 0x064 Raw Value: 0x%08X\n", val);
++    printf("  - Config/Accept Cap Error Frame Cnt (19:16): %u\n", cap_err_cnt);
++    printf("  - Unknown Command Frame Cnt       (15:8) : %u\n", unknown_com_cnt);
++    printf("  - Unknown AD Cap Type Frame Cnt   (7:0)  : %u\n", unknown_ad_cnt);
++}
++
++void dump_ltpi_error_counts(const u8 ltpi_index)
++{
++    u32 ltpi_base_addr;
++    if (ltpi_index == 0)
++    {
++        ltpi_base_addr = ASPEED_LTPI0_BASE;
++    }
++    else if (ltpi_index == 1)
++    {
++        ltpi_base_addr = ASPEED_LTPI1_BASE;
++    }
++    else
++    {
++        printf("ERROR: LTPI index shall less than 2.\n");
++        return;
++    }
++
++    u32 reg_val;
++
++    dump_non_zero_errors(ltpi_base_addr);
++
++    reg_val = readl(ltpi_base_addr + LTPI_LINK_LOST_CNT);
++    if (reg_val != 0) dump_ltpi_0x05c_raw(reg_val);
++    reg_val = readl(ltpi_base_addr + 0x60);
++    if (reg_val != 0) dump_ltpi_0x060_raw(reg_val);
++    reg_val = readl(ltpi_base_addr + 0x64);
++    if (reg_val != 0) dump_ltpi_0x064_raw(reg_val);
++
++}
++
++void dump_ltpi_status(const u8 ltpi_index)
++{
++    const u32 LINK_ST_ADVERTISE = 0x02;
++    u32 ltpi_base_addr;
++    if (ltpi_index == 0)
++    {
++        ltpi_base_addr = ASPEED_LTPI0_BASE;
++    }
++    else if (ltpi_index == 1)
++    {
++        ltpi_base_addr = ASPEED_LTPI1_BASE;
++    }
++    else
++    {
++        printf("ERROR: LTPI index shall less than 2.\n");
++        return;
++    }
++
++    const u32 ltpi_link_st = readl((void *)ltpi_base_addr + LTPI_LINK_ST);
++    const u32 remote_st = FIELD_GET(REG_LTPI_LINK_ST_REMOTE, ltpi_link_st);
++    if (remote_st >= LINK_ST_ADVERTISE)
++    {
++        compare_ltpi_capabilities(ltpi_index);
++        printf("\n== Remote LTPI Capability ==\n");
++        // Show Remote Status
++        const u32 ltpi_ad_cap_low_remote = readl((void *)ltpi_base_addr + LTPI_AD_CAP_LOW_REMOTE);
++        const u32 ltpi_ad_cap_high_remote = readl((void *)ltpi_base_addr + LTPI_AD_CAP_HIGH_REMOTE);
++        dump_ltpi_ad_cap(ltpi_ad_cap_low_remote, ltpi_ad_cap_high_remote);
++    }
++    else
++    {
++        printf("ERROR: Unable to get remote LTPI status.\n");
++    }
++
++    printf("== Event Counters ==\n");
++    dump_ltpi_error_counts(ltpi_index);
++}
++
++static void __maybe_unused ltpi_link_enhancement(void)
++{
++	int err;
++    const char* LTPI_CMD = "ltpi";
++    const u16 ltpi_retry_delay = 1000; // mSec
++    u8 retry_count = 5;
++
++    while (retry_count > 0)
++    {
++        err = run_command(LTPI_CMD, 0);
++        if (err !=0)
++        {
++	        printf("%s: LTPI not entered operational state. (Retry %d)\n", __func__, retry_count);
++        }
++        else
++        {
++	        printf("%s: LTPI entered operational state. (Retry %d)\n", __func__, retry_count);
++            break;
++        }
++        mdelay(ltpi_retry_delay);
++        retry_count --;
++    }
++
++	printf("========== LTPI 0 Status ===========\n");
++    dump_ltpi_status(0);
++	printf("========== LTPI 1 Status ===========\n");
++    dump_ltpi_status(1);
++}
++
+ void __maybe_unused acpi_init(void)
+ {
+ 	printf("TODO: %s for AST2700.\n", __func__);
+@@ -53,6 +518,12 @@ void board_quiesce_devices(void)
+ 	u32 sgpio_bytes;
+ 
+ 	printf("Board: %s\n", __FILE__);
++
++	if (env_get_yesno("ltpi_link_enhancement") == 1) {
++		printf("Enable LTPI Link Enhancement.\n");
++		ltpi_link_enhancement();
++	}
++
+ 	if (!env_get("openbmconce")) {
+ 		printf("Enable BMC Kernel boot WDT for robustness.\n");
+ 		rearm_os_boot_wdt();
+-- 
+2.43.0
+

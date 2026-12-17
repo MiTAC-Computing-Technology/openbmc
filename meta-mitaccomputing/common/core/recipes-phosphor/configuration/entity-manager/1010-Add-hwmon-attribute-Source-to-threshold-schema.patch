@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "justin.kuo" <justin.kuo@mitaccomputing.com>
+Date: Mon, 09 Nov 2026 11:31:42 +0800
+Subject: [PATCH] Add hwmon attribute Source to the threshold schema
+
+Add the optional "Source" field to the Thresholds definition. It names
+an hwmon attribute that supplies the threshold value and is only
+supported by psusensor. Exactly one of Value or Source must be given, so
+Value is no longer always required.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+---
+ schemas/legacy.json | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/schemas/legacy.json b/schemas/legacy.json
+index 1140828..f52b0ef 100644
+--- a/schemas/legacy.json
++++ b/schemas/legacy.json
+@@ -1388,11 +1388,24 @@
+                             "minimum": 0,
+                             "maximum": 4
+                         },
++                        "Source": {
++                            "description": "Name of an hwmon attribute (for example power1_cap_max) that supplies the threshold value, in the same unit as the sensor input. Only supported by psusensor; other daemons ignore it. Exactly one of Value or Source must be given. The attribute value must be greater than 0. While it cannot be read (for example the CPU is not ready yet), psusensor retries every 10 seconds for up to 3 minutes of sensor readable time. A missing attribute is not retried. If it cannot be read, the threshold is not set (nan).",
++                            "type": "string"
++                        },
+                         "Value": {
++                            "description": "Fixed threshold value. Exactly one of Value or Source must be given.",
+                             "type": "number"
+                         }
+                     },
+-                    "required": ["Direction", "Name", "Severity", "Value"],
++                    "required": ["Direction", "Name", "Severity"],
++                    "oneOf": [
++                        {
++                            "required": ["Value"]
++                        },
++                        {
++                            "required": ["Source"]
++                        }
++                    ],
+                     "type": "object"
+                 },
+                 "type": "array"
+--
+2.43.0
+

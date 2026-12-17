@@ -1,0 +1,47 @@
+From f81ee794a49118ec943d030da0b0351a848007f1 Mon Sep 17 00:00:00 2001
+From: Allen Lin <mingchih.lin@mitaccomputing.com>
+Date: Wed, 9 Sep 2026 06:16:30 +0000
+Subject: [PATCH] [impv] Add power off event logs for watchdog timeout
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+
+Summary:
+ - Add a power-off event log when the watchdog timeut with the "Power Off" expire action.
+ - Add a status-only event log when the watchdog timeout with the "None" expire action.
+
+Reference:
+ - https://jira.navman.co.nz/jira/browse/BTS-52858
+---
+ include/watchdog_event_monitor.hpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/include/watchdog_event_monitor.hpp b/include/watchdog_event_monitor.hpp
+index 57ba24e..bfd7209 100644
+--- a/include/watchdog_event_monitor.hpp
++++ b/include/watchdog_event_monitor.hpp
+@@ -234,6 +234,22 @@ inline static void sendWatchdogEventLog(
+             conn, journalMsg, std::string(msg.get_path()), eventData, assert,
+             selBMCGenID, "REDFISH_MESSAGE_ID=%s", redfishMessageID.c_str(),
+             "REDFISH_MESSAGE_ARGS=%s", eventMessageArgs.c_str(), NULL);
++
++        if (eventData[0] ==
++            static_cast<uint8_t>(watchdogEventOffsets::powerDown))
++        {
++            sd_journal_send(
++                "MESSAGE=Host system power down due to watchdog timeout.",
++                "REDFISH_MESSAGE_ID=MiOBMC.0.1.HostPowerOffByWatchdog", NULL);
++        }
++        else if (eventData[0] ==
++                 static_cast<uint8_t>(watchdogEventOffsets::noAction))
++        {
++            sd_journal_send(
++                "MESSAGE=Watchdog timeout. Status only.",
++                "REDFISH_MESSAGE_ID=MiOBMC.0.1.WatchdogTimeoutStatusOnly",
++                NULL);
++        }
+     }
+ }
+ 
+-- 
+2.43.0
+

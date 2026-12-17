@@ -1,0 +1,3781 @@
+From 813955322a15ad271c6190468ad61e0f4155b05d Mon Sep 17 00:00:00 2001
+From: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+Date: Mon, 2 Nov 2026 06:34:02 +0000
+Subject: [PATCH 1/1] early_vga: Rework status bar, cut CPU usage
+
+While the host boots, early_vga spent a large share of the BMC's CPU
+redrawing the screen, and its one-line status bar could not show what an
+operator needs. This change fixes both and adds decoded POST codes and
+shared NIC state.
+
+Redraw scheduling. POST codes arrive in dense bursts. The old loop
+handled one D-Bus message per iteration, recomposited the whole logo and
+rendered the full screen twice for every message, and slept for a second
+when idle: 8005 full-screen renders and about 3.4 s of CPU time for 4000
+codes at 1000 codes/s. Now incoming codes only update a pending value,
+the screen is redrawn at most every 100 ms with the latest value, only
+the scanlines of the status bar are composited and written, and the loop
+blocks until the nearest timer. The D-Bus socket is drained completely
+on each wake-up, with a 100 ms budget, because
+dbus_connection_read_write() reads only about 2 KB per call.
+
+Repaint. The service draws into /dev/fb0, which the kernel console
+shares, so console text, its cursor, or a host that re-initialises the
+shared VGA stay on screen until something overwrites them. The whole
+screen is repainted every --repaint seconds (default 2, 0 disables) and
+on every CurrentHostState change.
+
+Status bar. One row per network interface (ethN in numeric order, then
+bond0, at most four). The BIOS side (POST code and its decoded message)
+is on the left, the BMC side on the right: name, IPv4 address or a state
+text, (Static) or (DHCP), and MAC, in aligned columns sized from the
+font. Layout and field text are pure code (statusbar.[ch], netinfo.[ch])
+behind a small operations table, so they are unit tested;
+netinfo_sys.[ch] does the sysfs, ioctl and D-Bus access. Link state
+comes from IFF_UP and IFF_RUNNING. Static or DHCP comes from
+phosphor-networkd (DHCP4, then the deprecated DHCPEnabled), then from
+the systemd-networkd .network files, else (?). D-Bus calls have a 250 ms
+timeout, a 5 s back-off and a 30 s cache. The network state is read
+again every 2 s.
+
+Shared NIC. ftgmac100 has no PHY in NC-SI mode and switches the carrier
+on when the interface is opened, whether or not a NIC answers: on the
+target operstate is up and carrier is 1 with no OCP NIC installed.
+ncsi_info.[ch] therefore asks the NC-SI stack (NCSI_CMD_PKG_INFO dump
+over generic netlink) and shows "Detecting NIC..." while probing,
+"Shared-NIC not detected" when no channel answered, and "Cable Not
+Present" when a channel reports no link. Mode and MAC stay empty while
+there is no NIC. --shared-nic selects the interface (default: device
+tree use-ncsi or use-nc-si); --shared-nic-wait sets the probing time
+(default 60 s, 17 s measured). The kernel dump walks package ids from 0
+and stops at the first missing one. The OCP NIC defaults to id 0;
+another id would not be seen.
+
+POST code decoding. --postcode-map names a JSON file (schema
+early_vga/postcode-map/1: exact codes and ranges) which turns codes into
+short messages. Starter maps for Intel, AMD and an empty one are
+installed under ${datadir}/fbida. The tables are BIOS vendor specific
+and must be verified against the BIOS in use. The option names a path,
+normally a symbolic link set up at run time. The file is not trusted: it
+must be a regular file (opened with O_NONBLOCK) of at most 1 MiB,
+nesting is limited to 16, and a file which fails never replaces a
+working map. The path is checked every 2 s with stat(); a new,
+retargeted or repaired file is loaded and the code on screen is decoded
+again. Adds a build dependency on json-c.
+
+DRM backend (optional, inert on fbdev). A flush_lines() hook hands
+DirtyFB a clip rectangle; a reset_display() hook switches the CRTC off
+and on to force a modeset, on every host state change and every N
+seconds with --remodeset N. drm_restore_display() gets a NULL check,
+--debug-display logs the CRTC state, and drm_flush_display() is
+unchanged.
+
+New options: --postcode-map, --repaint, --shared-nic, --shared-nic-wait,
+--debug-display, --remodeset. They live in the shared option table and
+also show up in fbi --help; fbi, fbpdf and exiftran do not use them.
+
+Tested:
+- x86 bench (fake display, fake NICs, real D-Bus signals), 4000 POST
+  codes at 1000 codes/s, 1024x768: 8005 full-screen renders became 5
+  full-screen plus 41 status bar renders, CPU time went from 3.4 s to
+  0.05..0.09 s, and the last code sent was the last code shown.
+- Unit tests with sanitizers: layout and network logic 487,465 checks;
+  JSON loader 87 (FIFO, devices, link loops, huge and corrupted files);
+  run time link lifecycle 44; NC-SI parser 16 plus about 300,000
+  corrupted inputs; shared NIC detection 19; .network fallback 46; fake
+  phosphor-networkd with both DHCP property generations 36 and 9.
+- End to end on the bench: eth1 lifecycle (probing, not detected, no
+  cable, address, removed), no stale pixels after a change of rows or of
+  the MAC column, map link created late, retargeted, damaged and
+  replaced by a FIFO.
+- On target (AST2700, fbdev) without an OCP NIC:M2810Z6 (expect
+  "Shared-NIC not detected").
+- On target with an OCP NIC: M2810Z6 (reply content and link bit).
+- On target: CPU use and the bar at 800x600: M2810Z6.
+- DHCP4 and DHCPEnabled on a live image: 2.18.0-MiOBMC.
+
+Upstream-Status: Inappropriate [No upstream maintenance]
+Signed-off-by: Jian-Ming Wang <jian.ming.wang@mitaccomputing.com>
+---
+ drmtools.c                   |  82 +++++
+ drmtools.h                   |   1 +
+ early_vga.c                  | 673 ++++++++++++++++++++++++++---------
+ fb-gui.c                     |  75 ++++
+ fb-gui.h                     |   4 +
+ fbiconfig.c                  |  30 ++
+ fbiconfig.h                  |  10 +
+ gfx.h                        |   4 +
+ meson.build                  |  12 +-
+ ncsi_info.c                  | 366 +++++++++++++++++++
+ ncsi_info.h                  |  46 +++
+ ncsi_uapi_compat.h           |  65 ++++
+ netinfo.c                    | 151 ++++++++
+ netinfo.h                    |  94 +++++
+ netinfo_sys.c                | 598 +++++++++++++++++++++++++++++++
+ netinfo_sys.h                |  63 ++++
+ postcode/postcode-amd.json   | 174 +++++++++
+ postcode/postcode-intel.json | 102 ++++++
+ postcode/postcode-none.json  |   6 +
+ postcode_map.c               | 485 +++++++++++++++++++++++++
+ postcode_map.h               |  66 ++++
+ statusbar.c                  | 128 +++++++
+ statusbar.h                  |  45 +++
+ 23 files changed, 3101 insertions(+), 179 deletions(-)
+ create mode 100644 ncsi_info.c
+ create mode 100644 ncsi_info.h
+ create mode 100644 ncsi_uapi_compat.h
+ create mode 100644 netinfo.c
+ create mode 100644 netinfo.h
+ create mode 100644 netinfo_sys.c
+ create mode 100644 netinfo_sys.h
+ create mode 100644 postcode/postcode-amd.json
+ create mode 100644 postcode/postcode-intel.json
+ create mode 100644 postcode/postcode-none.json
+ create mode 100644 postcode_map.c
+ create mode 100644 postcode_map.h
+ create mode 100644 statusbar.c
+ create mode 100644 statusbar.h
+
+diff --git a/drmtools.c b/drmtools.c
+index acccc29..6dc34f5 100644
+--- a/drmtools.c
++++ b/drmtools.c
+@@ -19,6 +19,7 @@
+ 
+ /* device */
+ int drm_fd;
++int drm_debug;
+ drmModeEncoder *drm_enc = NULL;
+ drmModeModeInfo *drm_mode = NULL;
+ drmModeConnector *drm_conn = NULL;
+@@ -226,8 +227,29 @@ static int drm_show_fb(struct drmfb *fb)
+ 
+ /* ------------------------------------------------------------------ */
+ 
++/* what the drm core thinks the crtc looks like (NOT the real hardware state) */
++static void drm_log_crtc(const char *tag)
++{
++    drmModeCrtc *c;
++
++    if (!drm_debug)
++        return;
++    c = drmModeGetCrtc(drm_fd, drm_enc->crtc_id);
++    if (!c) {
++        fprintf(stderr, "drm: %-12s crtc %u: drmModeGetCrtc failed\n",
++                tag, drm_enc->crtc_id);
++        return;
++    }
++    fprintf(stderr, "drm: %-12s crtc %u: fb %u, mode_valid %d, %s\n",
++            tag, c->crtc_id, c->buffer_id, c->mode_valid,
++            c->mode_valid ? c->mode.name : "-");
++    drmModeFreeCrtc(c);
++}
++
+ static void drm_restore_display(void)
+ {
++    if (!fbc)
++        fbc = &fb1;
+     drm_show_fb(fbc);
+ }
+ 
+@@ -238,6 +260,64 @@ static void drm_flush_display(bool second)
+     drmModeDirtyFB(drm_fd, fbc->id, 0, 0);
+ }
+ 
++/*
++ * Flush only the scanlines first..last (inclusive).
++ *
++ * Like drm_flush_display() this deliberately re-programs the crtc on every
++ * flush.  The display state can be changed behind our back (the kernel
++ * console / fbdev emulation taking over the crtc, the host re-initializing
++ * the shared VGA hardware when it is powered on, ...), and re-asserting it
++ * here is what brings our picture back.  Callers are expected to rate-limit
++ * their flushes.
++ */
++static void drm_flush_lines(int first, int last)
++{
++    drmModeClip clip;
++
++    if (first < 0)
++        first = 0;
++    if (last >= (int)drm_mode->vdisplay)
++        last = drm_mode->vdisplay - 1;
++    if (last < first)
++        return;
++    if (!fbc)
++        fbc = &fb1;
++
++    drm_show_fb(fbc);
++
++    clip.x1 = 0;
++    clip.x2 = drm_mode->hdisplay;
++    clip.y1 = first;
++    clip.y2 = last + 1;
++    drmModeDirtyFB(drm_fd, fbc->id, &clip, 1);
++}
++
++/*
++ * Force a real modeset: switch the crtc off, then on again.
++ *
++ * Calling drmModeSetCrtc() with the very same mode and buffer again is not
++ * a modeset as far as the drm core is concerned, so the driver's "enable"
++ * path does not run and the display hardware is not touched.  That is not
++ * enough when the hardware was changed behind the driver's back, for
++ * example when the host powers on and re-initializes the shared VGA
++ * (blanked, sync disabled, different mode ...).  A real off/on cycle makes
++ * the driver bring the hardware into a known state again.
++ */
++static void drm_reset_display(void)
++{
++    int rc1, rc2;
++
++    if (!fbc)
++        fbc = &fb1;
++    drm_log_crtc("before");
++    rc1 = drmModeSetCrtc(drm_fd, drm_enc->crtc_id, 0, 0, 0, NULL, 0, NULL);
++    drm_log_crtc("crtc off");
++    rc2 = drm_show_fb(fbc);
++    drm_log_crtc("crtc on");
++    if (drm_debug)
++        fprintf(stderr, "drm: reset display: off rc=%d, on rc=%d\n", rc1, rc2);
++}
++
+ gfxstate *drm_init(const char *device, const char *output,
+                    const char *mode, bool pageflip)
+ {
+@@ -280,6 +360,8 @@ gfxstate *drm_init(const char *device, const char *output,
+     gfx->restore_display = drm_restore_display;
+     gfx->cleanup_display = drm_cleanup_display;
+     gfx->flush_display   = drm_flush_display;
++    gfx->flush_lines     = drm_flush_lines;
++    gfx->reset_display   = drm_reset_display;
+ 
+     fstat(drm_fd, &st);
+     gfx->devnum = st.st_rdev;
+diff --git a/drmtools.h b/drmtools.h
+index 169157e..dea56c1 100644
+--- a/drmtools.h
++++ b/drmtools.h
+@@ -3,6 +3,7 @@
+ 
+ /* internal */
+ extern int drm_fd;
++extern int drm_debug;     /* log display state changes to stderr */
+ extern drmModeEncoder *drm_enc;
+ extern drmModeModeInfo *drm_mode;
+ extern drmModeConnector *drm_conn;
+diff --git a/early_vga.c b/early_vga.c
+index b9dded0..9ef78fa 100644
+--- a/early_vga.c
++++ b/early_vga.c
+@@ -24,6 +24,9 @@
+ #include <sys/time.h>
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
++#include <poll.h>
++#include <stdarg.h>
++#include <inttypes.h>
+ 
+ #include <linux/kd.h>
+ #include <linux/vt.h>
+@@ -42,6 +45,10 @@
+ #include "filter.h"
+ #include "desktop.h"
+ #include "fbiconfig.h"
++#include "netinfo.h"
++#include "netinfo_sys.h"
++#include "postcode_map.h"
++#include "statusbar.h"
+ 
+ #include "transupp.h"           /* Support routines for jpegtran */
+ #include "jpegtools.h"
+@@ -54,8 +61,24 @@
+ #include <net/if.h>
+ #include <arpa/inet.h>
+ 
+-#define POSTCODE_INFO_LEN 20
+-#define BMC_ETH_INFO_LEN 100
++#define POSTCODE_INFO_LEN 32
++#define POSTCODE_MSG_LEN 64
++
++/* how often the network state is read again (cheap: a few syscalls) */
++#define NET_RESCAN_MS 2000
++
++/*
++ * The status line is redrawn at most once per this many milliseconds while
++ * POST codes are streaming in (see update_post_code()).
++ */
++#define STATUS_REFRESH_MS 100
++
++#ifdef EARLY_VGA_DEBUG
++# define dbg(fmt, ...) \
++    fprintf(stderr, "%s:%d " fmt "\n", __func__, __LINE__, ##__VA_ARGS__)
++#else
++# define dbg(...) do { } while (0)
++#endif
+ 
+ /* ---------------------------------------------------------------------- */
+ 
+@@ -66,6 +89,9 @@ int             v_steps = 50;
+ int             h_steps = 50;
+ int             textreading = 0, redraw = 0, statusline = 1;
+ int             fitwidth;
++int             repaint_secs = 2;   /* full redraw interval, 0 = off */
++int             remodeset_secs = 0; /* forced modeset interval, 0 = off */
++int             debug_display = 0;  /* log display events to stderr */
+ 
+ /* file list */
+ struct flist {
+@@ -126,6 +152,11 @@ int interactive = 0;
+ static char *fontname = NULL;
+ static cairo_font_extents_t *extents;
+ 
++/* height of one status bar row, and number of rows currently in use */
++static int status_lines = 1;
++static int line_h(void) { return (int)ceil(extents->height); }
++static int status_y1(void) { return gfx->vdisplay - status_lines * line_h(); }
++
+ /* ---------------------------------------------------------------------- */
+ /* fwd declarations                                                       */
+ 
+@@ -375,13 +406,15 @@ shadow_draw_image(struct ida_image *img, int xoff, int yoff,
+     if (img->i.height < gfx->vdisplay)
+         ys += (gfx->vdisplay - img->i.height) / 2;
+ 
+-    shadow_composite_image(img, xs - xoff, ys - yoff, weight);
++    /* only touch the requested scanlines, not the whole image */
++    shadow_composite_image_lines(img, xs - xoff, ys - yoff, weight,
++                                 first, last);
+ }
+ 
+ static void status_prepare(void)
+ {
+     struct ida_image *img = flist_img_get(fcurrent);
+-    int y1 = gfx->vdisplay - extents->height;
++    int y1 = status_y1();
+     int y2 = gfx->vdisplay - 1;
+ 
+     if (img) {
+@@ -393,30 +426,50 @@ static void status_prepare(void)
+     //shadow_draw_line(0, gfx->hdisplay-1, y1-1, y1-1);
+ }
+ 
+-static void status_update(unsigned char *desc, char *info)
++/* draw the status line into the shadow buffer only, display is not touched */
++static void status_draw(const char *desc, const char *info)
+ {
+-    int yt = gfx->vdisplay - extents->height;
++    int y1 = status_y1();
+     char str[128];
+ 
+     if (!statusline)
+         return;
+     status_prepare();
+-    
++
+     snprintf(str,ARRAY_SIZE(str),"%s",desc);
+-    shadow_draw_string(0, yt, str, -1);
+-    if (info) {
+-        snprintf(str,ARRAY_SIZE(str), "%s", info);
+-    } else {
+-        snprintf(str,ARRAY_SIZE(str), "");
+-    }
+-    shadow_draw_string(gfx->hdisplay, yt, str, 1);
++    shadow_draw_string(0, y1, str, -1);
++    snprintf(str,ARRAY_SIZE(str), "%s", info ? info : "");
++    shadow_draw_string(gfx->hdisplay, y1, str, 1);
++}
+ 
+-    shadow_render(gfx);
++static void status_update(const char *desc, const char *info)
++{
++    int y1 = status_y1();
++    int y2 = gfx->vdisplay - 1;
++
++    if (!statusline)
++        return;
++    status_draw(desc, info);
++
++    /* only the status line changed, don't copy the whole screen */
++    shadow_render_lines(gfx, y1, y2);
++}
++
++/* draw the picture (logo) over the whole screen, shadow buffer only */
++static void picture_draw(void)
++{
++    struct ida_image *im = flist_img_get(fcurrent);
++
++    if (im)
++        shadow_draw_image(im, fcurrent->left, fcurrent->top,
++                          0, gfx->vdisplay - 1, 100);
++    else
++        shadow_clear();
+ }
+ 
+ static void status_error(unsigned char *msg)
+ {
+-    int yt = gfx->vdisplay - extents->height;
++    int yt = status_y1();
+     char str[128];
+ 
+     status_prepare();
+@@ -428,90 +481,354 @@ static void status_error(unsigned char *msg)
+     sleep(2);
+ }
+ 
+-static bool get_net_info_from_socket(const int fd, const char* intfName, const char* msg, const int msg_max_len)
++/* ---------------------------------------------------------------------- */
++/* POST code monitoring (OpenBMC, via D-Bus) and the status bar            */
++
++static int64_t now_ms(void)
+ {
+-    struct ifreq ifr;
+-    ifr.ifr_addr.sa_family = AF_INET;
+-    strncpy(ifr.ifr_name, intfName, IFNAMSIZ-1);
+-    if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0)
+-        return false;
+-
+-    unsigned char mac_address[6];
+-    memcpy(mac_address, ifr.ifr_hwaddr.sa_data, 6); 
+-
+-    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+-        snprintf(msg, msg_max_len, "[%s] %s, %02x:%02x:%02x:%02x:%02x:%02x", intfName, inet_ntoa(((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr), 
+-                                                                            mac_address[0],
+-                                                                            mac_address[1],
+-                                                                            mac_address[2],
+-                                                                            mac_address[3],
+-                                                                            mac_address[4],
+-                                                                            mac_address[5]);
+-    } else {
+-        snprintf(msg, msg_max_len, "[%s] Network Unplugged", intfName);
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++/* debug log (--debug-display): "[  12.345] message" on stderr */
++static void dlog(const char *fmt, ...)
++{
++    static int64_t t0;
++    int64_t t;
++    va_list ap;
++
++    if (!debug_display)
++        return;
++    if (!t0)
++        t0 = now_ms();
++    t = now_ms() - t0;
++    fprintf(stderr, "[%4d.%03d] ", (int)(t / 1000), (int)(t % 1000));
++    va_start(ap, fmt);
++    vfprintf(stderr, fmt, ap);
++    va_end(ap);
++    fputc('\n', stderr);
++}
++
++static struct postcode_src *pcsrc;      /* --postcode-map, may be NULL */
++static struct net_sys netsys;           /* system backend for the network info */
++static struct net_ops netops;
++static int64_t t_start;                 /* for the link-up grace period */
++
++/*
++ * While the host boots, POST codes can arrive in very dense bursts.
++ * Redrawing the status bar for every single one of them burns a lot of
++ * CPU time on the BMC.  So incoming updates are only recorded in this
++ * structure, and the screen is refreshed at most once every
++ * STATUS_REFRESH_MS, always showing the most recent values.
++ */
++struct post_state {
++    char postcode[POSTCODE_INFO_LEN];   /* "Post Code: 0x00A0" */
++    char msg[POSTCODE_MSG_LEN];         /* decoded message or "" */
++    uint64_t code;                      /* the code shown, if have_code */
++    bool have_code;
++    struct net_info net;
++    int rendered_rows;                  /* rows of the bar on the display now */
++    bool dirty;                         /* status bar needs to be redrawn */
++    bool repaint;                       /* whole screen needs to be redrawn */
++    bool hard;                          /* ... after a real modeset */
++    bool rescan;                        /* read the network state now */
++};
++
++static void post_set_text(struct post_state *st, const char *text, const char *msg)
++{
++    if (strcmp(st->postcode, text) == 0 && strcmp(st->msg, msg) == 0)
++        return;                         /* unchanged, nothing to redraw */
++    snprintf(st->postcode, sizeof(st->postcode), "%s", text);
++    snprintf(st->msg, sizeof(st->msg), "%s", msg);
++    st->have_code = false;              /* post_set_code() sets it again */
++    st->dirty = true;
++}
++
++static void post_set_code(struct post_state *st, uint64_t code)
++{
++    char text[POSTCODE_INFO_LEN];
++    const char *m = postcode_src_lookup(pcsrc, code);
++
++    snprintf(text, sizeof(text), "Post Code: 0x%04" PRIX64, code);
++    post_set_text(st, text, m ? m : "");
++    st->code = code;
++    st->have_code = true;
++}
++
++/*
++ * The map file is reached through a path which is typically a symbolic link
++ * set up at run time.  Look at it again from time to time: a link which shows
++ * up late, or which is changed to point to another file, takes effect without
++ * restarting.  A file which cannot be used is reported once and never
++ * replaces a map which works.
++ */
++static void post_refresh_map(struct post_state *st)
++{
++    char msg[512];
++    int r = postcode_src_refresh(pcsrc, msg, sizeof(msg));
++
++    if (r == PCSRC_UNCHANGED)
++        return;
++    fprintf(stderr, "early_vga: POST code map: %s\n", msg);
++    if (r == PCSRC_LOADED && st->have_code) {
++        /* another map: the code on the screen may read differently now */
++        const char *m = postcode_src_lookup(pcsrc, st->code);
++
++        if (strcmp(st->msg, m ? m : "") != 0) {
++            snprintf(st->msg, sizeof(st->msg), "%s", m ? m : "");
++            st->dirty = true;
++        }
+     }
++}
+ 
+-    ioctl(fd, SIOCGIFADDR, ifr);
+-    return true;
++static void post_scan_net(struct post_state *st)
++{
++    struct net_info ni;
++    int i;
++
++    net_collect(&netops, now_ms() - t_start, &ni);
++    if (net_info_equal(&ni, &st->net))
++        return;
++    st->net = ni;
++    st->dirty = true;
++    dlog("network: %d interface(s)", ni.nrows);
++    for (i = 0; i < ni.nrows; i++)
++        dlog("  %s  %s  %s  %s", ni.row[i].name, ni.row[i].ip,
++             ni.row[i].mode, ni.row[i].mac);
+ }
+ 
+-static const char* get_network_intf_info()
++/* ---- drawing ---- */
++
++static int status_cols(void)
+ {
+-    int fd;
+-    struct ifreq ifr;
+-    int banner_buf_len = 150;
+-    char* banner_buf = malloc(banner_buf_len);
++    double w = extents->max_x_advance;
++    int cols = w > 0 ? (int)(gfx->hdisplay / w) : 80;
+ 
+-    if (banner_buf == NULL)
+-        return NULL;
++    return cols > 0 ? cols : 1;
++}
++
++/* draw the status bar into the shadow buffer: BIOS left, BMC right */
++static void post_draw_bar(const struct post_state *st)
++{
++    struct sb_layout L;
++    double cw = extents->max_x_advance;
++    int r, c, y;
+ 
+-    fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (!statusline)
++        return;
++    sb_compose(&L, status_cols(), st->postcode, st->msg, &st->net);
++    status_lines = L.rows;
++    status_prepare();
++    for (r = 0; r < L.rows; r++) {
++        y = status_y1() + r * line_h();
++        if (L.left[r][0])
++            shadow_draw_string(0, y, L.left[r], -1);
++        for (c = 0; c < L.ncols; c++)
++            if (L.cell[r][c][0])
++                shadow_draw_string((int)((L.right_x + L.col_x[c]) * cw), y,
++                                   L.cell[r][c], -1);
++    }
++}
+ 
+-    char bond0_buf[BMC_ETH_INFO_LEN];
+-    if (get_net_info_from_socket(fd, "bond0", bond0_buf, BMC_ETH_INFO_LEN)) {
+-        snprintf(banner_buf, banner_buf_len, "%s", bond0_buf);
++/*
++ * Redraw everything (picture + bar) and push all of it to the display,
++ * which also re-asserts the video mode.  This is what "washes" away
++ * anything which got drawn over our picture behind our back (kernel
++ * console output, the host re-initializing the shared VGA, ...).
++ */
++static void post_render_full(struct post_state *st)
++{
++    status_lines = sb_rows(&st->net);
++    picture_draw();
++    post_draw_bar(st);
++    shadow_render(gfx);
++    st->rendered_rows = status_lines;
++}
++
++/* cheap update: only the scanlines of the bar */
++static void post_render_bar(struct post_state *st)
++{
++    post_draw_bar(st);
++    shadow_render_lines(gfx, status_y1(), gfx->vdisplay - 1);
++}
++
++/* ---- D-Bus ---- */
++
++/* 'entry' points to the variant holding the "Value" property */
++static void post_parse_value(DBusMessageIter *entry, struct post_state *st)
++{
++    DBusMessageIter var, structIter;
++    int type;
++
++    if (dbus_message_iter_get_arg_type(entry) != DBUS_TYPE_VARIANT) {
++        dbg("Value is not a variant");
++        return;
++    }
++    dbus_message_iter_recurse(entry, &var);
++    if (dbus_message_iter_get_arg_type(&var) != DBUS_TYPE_STRUCT)
++        return;
++    dbus_message_iter_recurse(&var, &structIter);
++
++    type = dbus_message_iter_get_arg_type(&structIter);
++    if (type == DBUS_TYPE_UINT64) {
++        /* legacy format */
++        uint64_t post_code;
++
++        dbus_message_iter_get_basic(&structIter, &post_code);
++        post_set_code(st, post_code);
++    } else if (type == DBUS_TYPE_ARRAY) {
++        /* new format */
++        DBusMessageIter array;
++
++        dbus_message_iter_recurse(&structIter, &array);
++        if (dbus_message_iter_get_arg_type(&array) == DBUS_TYPE_BYTE) {
++            const uint8_t *bytes = NULL;
++            int n = 0;
++
++            dbus_message_iter_get_fixed_array(&array, &bytes, &n);
++            if (bytes && n >= 2)
++                post_set_code(st, ((uint64_t)bytes[1] << 8) | bytes[0]);
++        } else {
++            dbg("Invalid data type for element of post code");
++        }
+     } else {
+-        char eth0_buf[BMC_ETH_INFO_LEN] = {0};
+-        char eth1_buf[BMC_ETH_INFO_LEN] = {0};
++        dbg("Invalid data type for post code");
++    }
++}
++
++static void post_handle_properties_changed(DBusMessage *msg,
++                                           struct post_state *st)
++{
++    DBusMessageIter args;
++
++    if (!dbus_message_iter_init(msg, &args))
++        return;
+ 
+-        bool eth0_presence = get_net_info_from_socket(fd, "eth0", eth0_buf, BMC_ETH_INFO_LEN);
+-        bool eth1_presence = get_net_info_from_socket(fd, "eth1", eth1_buf, BMC_ETH_INFO_LEN);
+-        snprintf(banner_buf, banner_buf_len, "%s %s", eth0_buf, eth1_buf);
++    /*
++     *  Arg 1: String (interface name)
++     *  Arg 2: Array of DBUS_TYPE_DICT_ENTRY <STRING : VARIANT>
++     *  Arg 3: Array of invalidated properties
++     */
++    while (dbus_message_iter_get_arg_type(&args) != DBUS_TYPE_INVALID) {
++        if (dbus_message_iter_get_arg_type(&args) == DBUS_TYPE_ARRAY &&
++            dbus_message_iter_get_element_type(&args) == DBUS_TYPE_DICT_ENTRY) {
++            DBusMessageIter dict;
++
++            dbus_message_iter_recurse(&args, &dict);
++            while (dbus_message_iter_get_arg_type(&dict) ==
++                   DBUS_TYPE_DICT_ENTRY) {
++                DBusMessageIter entry;
++                const char *key = NULL;
++
++                dbus_message_iter_recurse(&dict, &entry);
++                dbus_message_iter_get_basic(&entry, &key);
++                dbus_message_iter_next(&entry);
++
++                if (key && !strcmp(key, "Value")) {
++                    post_parse_value(&entry, st);
++                } else if (key && !strcmp(key, "CurrentHostState")) {
++                    if (debug_display) {
++                        DBusMessageIter v;
++                        const char *val = NULL;
++
++                        if (dbus_message_iter_get_arg_type(&entry) ==
++                            DBUS_TYPE_VARIANT) {
++                            dbus_message_iter_recurse(&entry, &v);
++                            if (dbus_message_iter_get_arg_type(&v) ==
++                                DBUS_TYPE_STRING)
++                                dbus_message_iter_get_basic(&v, &val);
++                        }
++                        dlog("host state: %s", val ? val : "(?)");
++                    }
++                    post_set_text(st, "Post Code: Waiting BIOS", "");
++                    /* host power state changed (power cycle, reboot ...):
++                     * read the network again (also the Static/DHCP setting)
++                     * and, as the display may have been messed with,
++                     * redraw all of it */
++                    net_sys_invalidate(&netsys);
++                    st->rescan = true;
++                    st->repaint = true;
++                    st->hard = true;
++                } else {
++                    dbg("Key=%s", key ? key : "(null)");
++                }
++                dbus_message_iter_next(&dict);
++            }
++        }
++        dbus_message_iter_next(&args);
+     }
+-    close(fd);
+-    return banner_buf;
+ }
+ 
++/* force a real modeset, if the display backend can do that */
++static void display_reset(const char *why)
++{
++    if (!gfx->reset_display || !console_visible)
++        return;
++    dlog("forced modeset (%s)", why);
++    gfx->reset_display();
++}
++
++/*
++ * Read everything which is currently waiting on the bus and fold it into
++ * 'st'.  dbus_connection_read_write() only pulls a limited chunk (about 2k)
++ * from the socket per call, so it has to be repeated until the socket is
++ * empty.  Otherwise a burst of signals piles up faster than we consume it
++ * and the display falls further and further behind.  The time limit makes
++ * sure the screen still gets refreshed under a continuous flood.
++ */
++static void post_drain(DBusConnection *conn, struct post_state *st)
++{
++    int64_t start = now_ms();
++    DBusMessage *msg;
++    bool got;
++
++    do {
++        got = false;
++        dbus_connection_read_write(conn, 0);
++        while ((msg = dbus_connection_pop_message(conn)) != NULL) {
++            got = true;
++            if (dbus_message_is_signal(msg, "org.freedesktop.DBus.Properties",
++                                       "PropertiesChanged"))
++                post_handle_properties_changed(msg, st);
++            dbus_message_unref(msg);
++        }
++    } while (got && now_ms() - start < STATUS_REFRESH_MS);
++}
+ 
+ static uint64_t update_post_code(unsigned char *desc, char *info)
+ {
+-    char postcode_buffer[POSTCODE_INFO_LEN];
+-    char bmc_eth_info_buffer[BMC_ETH_INFO_LEN];
++    struct post_state st;
+     DBusError err;
+     DBusConnection* conn;
+-    DBusMessage* msg;
+-    DBusMessageIter args;
++    int64_t last_render, last_repaint, last_remodeset, last_net;
++    int64_t repaint_ms, remodeset_ms, now, wait_ms, t;
+     int ret;
+ 
+-    const char* bmc_eth_info = get_network_intf_info();
+-    if (bmc_eth_info != NULL) {
+-        snprintf(bmc_eth_info_buffer, sizeof(bmc_eth_info_buffer), "%s", bmc_eth_info);
+-        free(bmc_eth_info);
+-    }
+-    status_update("Dbus Init", bmc_eth_info_buffer);
++    (void)desc;
++    (void)info;
++
++    memset(&st, 0, sizeof(st));
++    t_start = now_ms();
++    post_set_text(&st, "Dbus Init", "");
++    post_scan_net(&st);
++    post_refresh_map(&st);
++    post_render_full(&st);
++
+     dbus_error_init(&err);
+     // connect to the bus
+     conn = dbus_bus_get(DBUS_BUS_SYSTEM, &err);
+-    if (dbus_error_is_set(&err)) { 
+-        fprintf(stderr, "Connection Error (%s)\n", err.message); 
+-        dbus_error_free(&err); 
+-        printf("Failed at dbus_bus_get.\n"); 
+-        status_update(err.message, bmc_eth_info_buffer);
+-        shadow_render(gfx);
++    if (dbus_error_is_set(&err)) {
++        fprintf(stderr, "Connection Error (%s)\n", err.message);
++        printf("Failed at dbus_bus_get.\n");
++        post_set_text(&st, err.message ? err.message : "D-Bus error", "");
++        post_render_bar(&st);
++        dbus_error_free(&err);
+     }
+     if (NULL == conn) {
+-        printf("Got NULL DBusConnection.\n"); 
+-        exit(1); 
++        printf("Got NULL DBusConnection.\n");
++        exit(1);
+     }
+     ret = dbus_bus_request_name(conn, "test.method.server",
+             DBUS_NAME_FLAG_REPLACE_EXISTING,
+@@ -519,122 +836,103 @@ static uint64_t update_post_code(unsigned char *desc, char *info)
+     if (dbus_error_is_set(&err)) {
+         fprintf(stderr, "Name Error (%s)\n", err.message);
+         dbus_error_free(&err);
+-        printf("Failed at dbus_bus_request_name.\n"); 
++        printf("Failed at dbus_bus_request_name.\n");
+     }
+     if (DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER != ret) {
+-        printf("Error: Not DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER.\n"); 
++        printf("Error: Not DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER.\n");
+         exit(1);
+     }
+     // add a rule for which messages we want to see
+ #define rule_post_code "type='signal',path='/xyz/openbmc_project/state/boot/raw0',interface='org.freedesktop.DBus.Properties'"
+ #define rule_restart_cause "type='signal',path='/xyz/openbmc_project/state/host0',interface='org.freedesktop.DBus.Properties'"
+-    dbus_bus_add_match(conn, 
+-         rule_post_code, 
+-         &err); // see signals from the given interface
+-    dbus_bus_add_match(conn, 
+-         rule_restart_cause, 
+-         &err); // see signals from the given interface
+-    dbus_connection_flush(conn);
+-    if (dbus_error_is_set(&err)) { 
++    dbus_bus_add_match(conn, rule_post_code, &err);
++    if (dbus_error_is_set(&err)) {
+         fprintf(stderr, "Match Error (%s)\n", err.message);
+-        exit(1); 
++        exit(1);
+     }
++    dbus_bus_add_match(conn, rule_restart_cause, &err);
++    if (dbus_error_is_set(&err)) {
++        fprintf(stderr, "Match Error (%s)\n", err.message);
++        exit(1);
++    }
++    dbus_connection_flush(conn);
+ 
+-    snprintf(postcode_buffer, sizeof(postcode_buffer), "Post Code: Waiting BIOS");
+-    status_update(postcode_buffer, bmc_eth_info_buffer);
+-    shadow_render(gfx);
+-    while (1){
+-        dbus_connection_read_write(conn, 0);
+-        msg = dbus_connection_pop_message(conn);
+-        if (msg == NULL) {
+-            sleep(1);
+-            continue;
++    /* now the network service can be asked for Static / DHCP */
++    net_sys_set_bus(&netsys, conn);
++    post_set_text(&st, "Post Code: Waiting BIOS", "");
++    post_scan_net(&st);
++
++    repaint_ms = repaint_secs > 0 ? (int64_t)repaint_secs * 1000 : 0;
++    remodeset_ms = remodeset_secs > 0 ? (int64_t)remodeset_secs * 1000 : 0;
++    dlog("early_vga running, repaint %d s, remodeset %d s, %d columns",
++         repaint_secs, remodeset_secs, status_cols());
++    post_render_full(&st);
++    st.dirty = st.repaint = st.hard = st.rescan = false;
++    last_render = last_repaint = last_remodeset = last_net = now_ms();
++
++    for (;;) {
++        /* 1. collect everything that is waiting on the bus (non-blocking) */
++        post_drain(conn, &st);
++        now = now_ms();
++
++        /* 2. read the network state again, periodically and on request */
++        if (st.rescan || now - last_net >= NET_RESCAN_MS) {
++            post_scan_net(&st);
++            post_refresh_map(&st);
++            st.rescan = false;
++            last_net = now_ms();
+         }
+-        if (dbus_message_is_signal(msg, "org.freedesktop.DBus.Properties", "PropertiesChanged")) {
+-            if (!dbus_message_iter_init(msg, &args))
+-                fprintf(stderr, "Message has no arguments!\n");
+-
+-            /*
+-             *  Arg 1: String
+-             *  Arg 2: Array of DBUS_TYPE_DICT_ENTRY
+-             *      Dict: <DBUS_TYPE_STRING:DBUS_TYPE_VARIANT>
+-             *                              DBUS_TYPE_STRUCT
+-             *  Arg 3: Array		
+-             *
+-             */
+-            while ((dbus_message_iter_get_arg_type (&args)) != DBUS_TYPE_INVALID) {
+-                int argType = dbus_message_iter_get_arg_type (&args);
+-                if (argType == DBUS_TYPE_ARRAY) {
+-                    int elementType = dbus_message_iter_get_element_type(&args);
+-                    if (elementType == DBUS_TYPE_DICT_ENTRY) {
+-                        DBusMessageIter dict;
+-                        dbus_message_iter_recurse(&args, &dict);
+-                        char *key;
+-                        while (dbus_message_iter_get_arg_type (&dict) == DBUS_TYPE_DICT_ENTRY) {
+-                            DBusMessageIter entry;
+-                            dbus_message_iter_recurse(&dict, &entry);
+-                            dbus_message_iter_get_basic(&entry, &key);
+-                            dbus_message_iter_next(&entry);
+-                            // key represent the property name. It is better to check interface name as well.
+-                            if (!strcmp(key, "Value")){
+-                                if (dbus_message_iter_get_arg_type (&entry) == DBUS_TYPE_VARIANT) {
+-                                    DBusMessageIter var;
+-                                    dbus_message_iter_recurse(&entry, &var);
+-                                    if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_STRUCT) {
+-                                        DBusMessageIter structIter;
+-                                        dbus_message_iter_recurse(&var, &structIter);
+-
+-                                        const int post_code_container_type = dbus_message_iter_get_arg_type(&structIter);
+-                                        if ( post_code_container_type == DBUS_TYPE_UINT64 ){
+-                                            // Legacy
+-                                            uint64_t post_code;
+-                                            dbus_message_iter_get_basic(&structIter, &post_code);
+-                                            snprintf(postcode_buffer, sizeof(postcode_buffer), "%s: 0x%04X", "Post Code", post_code);
+-                                            status_update(postcode_buffer, bmc_eth_info_buffer);
+-                                            shadow_render(gfx);
+-                                        } else if ( post_code_container_type == DBUS_TYPE_ARRAY ){
+-                                            // New
+-                                            DBusMessageIter array;
+-                                            dbus_message_iter_recurse(&structIter, &array);
+-
+-                                            const int post_code_element_type = dbus_message_iter_get_arg_type(&array);
+-                                            if ( post_code_element_type == DBUS_TYPE_BYTE ){
+-                                                uint8_t *intArrayArg;
+-                                                int elementNum;
+-                                                dbus_message_iter_get_fixed_array(&array, &intArrayArg, &elementNum);
+-                                                snprintf(postcode_buffer, sizeof(postcode_buffer), "%s: 0x%02X%02X", "Post Code", *(intArrayArg+1), *intArrayArg);
+-                                                status_update(postcode_buffer, bmc_eth_info_buffer);
+-                                                shadow_render(gfx);
+-                                            } else {
+-                                                fprintf(stderr, "%s:%d Invalid Data type for element of post code\n", __func__, __LINE__);
+-                                            }
+-                                        } else {
+-                                            fprintf(stderr, "%s:%d Invalid Data type for post code\n", __func__, __LINE__);
+-                                        }
+-                                    }
+-                                } else {
+-                                    fprintf(stderr, "%s:%d Checkpoint\n", __func__, __LINE__);
+-                                }
+-                            } else if (!strcmp(key, "CurrentHostState")){
+-                                const char* bmc_eth_info = get_network_intf_info();
+-                                if (bmc_eth_info != NULL) {
+-                                    snprintf(bmc_eth_info_buffer, sizeof(bmc_eth_info_buffer), "%s", bmc_eth_info);
+-                                    free(bmc_eth_info);
+-                                }
+-                                snprintf(postcode_buffer, sizeof(postcode_buffer), "Post Code: Waiting BIOS");
+-                                status_update(postcode_buffer, bmc_eth_info_buffer);
+-                                shadow_render(gfx);
+-                            } else {
+-                                fprintf(stderr, "%s:%d Key=%s\n", __func__, __LINE__, key);
+-                            }
+-                            dbus_message_iter_next (&dict);
+-                        }
+-                    }
+-                }
+-                dbus_message_iter_next (&args);
+-            }
++
++        /* 3. refresh the screen.  Either everything (on request, and
++         *    periodically; possibly after a forced modeset), or just the
++         *    status bar, but at most once per STATUS_REFRESH_MS */
++        if (st.hard || (remodeset_ms && now - last_remodeset >= remodeset_ms)) {
++            display_reset(st.hard ? "host state change" : "periodic");
++            st.hard = false;
++            st.repaint = true;
++            last_remodeset = now_ms();
++        }
++        if (sb_rows(&st.net) != st.rendered_rows) {
++            dlog("status bar changes from %d to %d row(s)",
++                 st.rendered_rows, sb_rows(&st.net));
++            st.repaint = true;          /* geometry changed: draw it all */
++        }
++        now = now_ms();
++        if (st.repaint || (repaint_ms && now - last_repaint >= repaint_ms)) {
++            dlog("full repaint: \"%s\" \"%s\"", st.postcode, st.msg);
++            post_render_full(&st);
++            st.repaint = st.dirty = false;
++            last_render = last_repaint = now_ms();
++        } else if (st.dirty && now - last_render >= STATUS_REFRESH_MS) {
++            dlog("status: \"%s\" \"%s\"", st.postcode, st.msg);
++            post_render_bar(&st);
++            st.dirty = false;
++            last_render = now_ms();
++        }
++
++        /* 4. sleep until something needs to be done */
++        now = now_ms();
++        wait_ms = MAX(0, NET_RESCAN_MS - (now - last_net));
++        if (repaint_ms) {
++            t = MAX(0, repaint_ms - (now - last_repaint));
++            if (t < wait_ms)
++                wait_ms = t;
++        }
++        if (remodeset_ms) {
++            t = MAX(0, remodeset_ms - (now - last_remodeset));
++            if (t < wait_ms)
++                wait_ms = t;
++        }
++        if (st.dirty) {
++            /* too early to redraw: let further messages pile up in the
++             * socket buffer and look again once the interval has passed */
++            t = MAX(0, STATUS_REFRESH_MS - (now - last_render));
++            if (t < wait_ms)
++                wait_ms = t;
++            poll(NULL, 0, (int)wait_ms);
++        } else if (!dbus_connection_read_write(conn, (int)wait_ms)) {
++            sleep(1);                   /* disconnected, don't spin */
+         }
+-        dbus_message_unref(msg);	    
+     }
+ }
+ 
+@@ -1207,6 +1505,25 @@ int main(int argc, char *argv[])
+     backup      = GET_BACKUP();
+     preserve    = GET_PRESERVE();
+     read_ahead  = GET_READ_AHEAD();
++    repaint_secs = GET_REPAINT();
++    remodeset_secs = GET_REMODESET();
++    debug_display = GET_DEBUG_DISPLAY();
++    drm_debug    = debug_display;
++    net_sys_init(&netsys, &netops);
++    net_sys_debug = debug_display;
++    net_sys_set_shared(&netsys, cfg_get_str(O_SHARED_NIC));
++    net_sys_set_shared_wait(&netsys, GET_SHARED_NIC_WAIT());
++    {
++        char *pcpath = cfg_get_str(O_POSTCODE_MAP);
++
++        if (pcpath && pcpath[0]) {
++            /* only the path is bound here; the file is read (and read again
++             * when it changes) by update_post_code() */
++            pcsrc = postcode_src_new(pcpath);
++            if (!pcsrc)
++                fprintf(stderr, "early_vga: out of memory, POST code messages are off\n");
++        }
++    }
+ 
+     max_mem_mb  = GET_CACHE_MEM();
+     blend_msecs = GET_BLEND_MSECS();
+diff --git a/fb-gui.c b/fb-gui.c
+index 772b91c..25a8585 100644
+--- a/fb-gui.c
++++ b/fb-gui.c
+@@ -56,6 +56,42 @@ void shadow_render(gfxstate *gfx)
+         gfx->flush_display(false);
+ }
+ 
++/*
++ * Like shadow_render(), but only copies scanlines first..last (inclusive)
++ * from the shadow buffer to the display.  Used for small status-line
++ * updates, where copying the whole screen is a waste of CPU time and
++ * (slow, uncached) video memory bandwidth.
++ */
++void shadow_render_lines(gfxstate *gfx, int first, int last)
++{
++    pixman_image_t *gfxfb;
++
++    if (!console_visible)
++	return;
++    if (first < 0)
++        first = 0;
++    if (last >= (int)gfx->vdisplay)
++        last = gfx->vdisplay - 1;
++    if (last < first)
++        return;
++
++    gfxfb = pixman_image_create_bits(gfx->fmt->pixman,
++                                     gfx->hdisplay,
++                                     gfx->vdisplay,
++                                     (void*)gfx->mem,
++                                     gfx->stride);
++    pixman_image_composite(PIXMAN_OP_SRC, pixman, NULL, gfxfb,
++                           0, first,
++                           0, 0,
++                           0, first,
++                           gfx->hdisplay, last - first + 1);
++    pixman_image_unref(gfxfb);
++    if (gfx->flush_lines)
++        gfx->flush_lines(first, last);
++    else if (gfx->flush_display)
++        gfx->flush_display(false);
++}
++
+ void shadow_clear_lines(int first, int last)
+ {
+     cairo_rectangle(context, 0, first, swidth, last - first + 1);
+@@ -145,6 +181,45 @@ void shadow_composite_image(struct ida_image *img,
+     }
+ }
+ 
++/*
++ * Like shadow_composite_image(), but only touches destination scanlines
++ * first..last (inclusive).  Source/destination clipping is done here, so
++ * only the rows which are really needed are composited.
++ */
++void shadow_composite_image_lines(struct ida_image *img,
++                                  int xoff, int yoff, int weight,
++                                  int first, int last)
++{
++    int dx1 = MAX(0, xoff);
++    int dx2 = MIN((int)swidth - 1, xoff + (int)img->i.width - 1);
++    int dy1 = MAX(first, yoff);
++    int dy2 = MIN(last, yoff + (int)img->i.height - 1);
++    int sx, sy, w, h;
++
++    if (dx2 < dx1 || dy2 < dy1)
++        return;
++    sx = dx1 - xoff;
++    sy = dy1 - yoff;
++    w  = dx2 - dx1 + 1;
++    h  = dy2 - dy1 + 1;
++
++    if (weight == 100) {
++        pixman_image_composite(PIXMAN_OP_SRC, img->p, NULL, pixman,
++                               sx, sy, 0, 0,
++                               dx1, dy1, w, h);
++    } else {
++        pixman_color_t color = {
++            .alpha = weight * 0xffff / 100,
++        };
++        pixman_image_t *mask = pixman_image_create_solid_fill(&color);
++
++        pixman_image_composite(PIXMAN_OP_OVER, img->p, mask, pixman,
++                               sx, sy, 0, 0,
++                               dx1, dy1, w, h);
++        pixman_image_unref(mask);
++    }
++}
++
+ void shadow_darkify(int x1, int x2, int y1,int y2, int percent)
+ {
+     cairo_rectangle(context, x1, y1,
+diff --git a/fb-gui.h b/fb-gui.h
+index 9a8c443..1256ae9 100644
+--- a/fb-gui.h
++++ b/fb-gui.h
+@@ -3,6 +3,7 @@
+ extern int visible;
+ 
+ void shadow_render(gfxstate *gfx);
++void shadow_render_lines(gfxstate *gfx, int first, int last);
+ void shadow_clear_lines(int first, int last);
+ void shadow_clear(void);
+ void shadow_set_palette(int fd);
+@@ -13,6 +14,9 @@ void shadow_draw_line(int x1, int x2, int y1,int y2);
+ void shadow_draw_rect(int x1, int x2, int y1,int y2);
+ void shadow_composite_image(struct ida_image *img,
+                             int xoff, int yoff, int weight);
++void shadow_composite_image_lines(struct ida_image *img,
++                                  int xoff, int yoff, int weight,
++                                  int first, int last);
+ void shadow_darkify(int x1, int x2, int y1,int y2, int percent);
+ 
+ int  shadow_draw_string(int x, int y, char *str, int align);
+diff --git a/fbiconfig.c b/fbiconfig.c
+index a986c3b..13d835d 100644
+--- a/fbiconfig.c
++++ b/fbiconfig.c
+@@ -182,6 +182,36 @@ struct cfg_cmdline fbi_cfg[] = {
+ 	.yesno    = 1,
+ 	.desc     = "use libinput (experimental)",
+ 
++    },{
++	.cmdline  = "repaint",
++	.option   = { O_REPAINT },
++	.needsarg = 1,
++	.desc     = "early_vga: redraw the whole screen every <arg> sec (0 = off)",
++    },{
++	.cmdline  = "remodeset",
++	.option   = { O_REMODESET },
++	.needsarg = 1,
++	.desc     = "early_vga: also force a real modeset every <arg> sec (0 = off)",
++    },{
++	.cmdline  = "shared-nic",
++	.option   = { O_SHARED_NIC },
++	.needsarg = 1,
++	.desc     = "early_vga: interface of the shared NIC (NC-SI), default: detect",
++    },{
++	.cmdline  = "shared-nic-wait",
++	.option   = { O_SHARED_NIC_WAIT },
++	.needsarg = 1,
++	.desc     = "early_vga: seconds to wait for a shared NIC to show up (60)",
++    },{
++	.cmdline  = "postcode-map",
++	.option   = { O_POSTCODE_MAP },
++	.needsarg = 1,
++	.desc     = "early_vga: JSON file which decodes POST codes into messages",
++    },{
++	.cmdline  = "debug-display",
++	.option   = { O_DEBUG_DISPLAY },
++	.yesno    = 1,
++	.desc     = "early_vga: log display events / drm state to stderr",
+     },{
+ 	/* end of list */
+     }
+diff --git a/fbiconfig.h b/fbiconfig.h
+index 67003b2..2a6b57b 100644
+--- a/fbiconfig.h
++++ b/fbiconfig.h
+@@ -31,6 +31,12 @@
+ #define O_PCD_RES		O_OPTIONS, "photocd-res"
+ #define O_INTERACTIVE	        O_OPTIONS, "interactive"
+ #define O_LIBINPUT	        O_OPTIONS, "libinput"
++#define O_REPAINT	        O_OPTIONS, "repaint"
++#define O_REMODESET	        O_OPTIONS, "remodeset"
++#define O_POSTCODE_MAP	        O_OPTIONS, "postcode-map"
++#define O_SHARED_NIC	        O_OPTIONS, "shared-nic"
++#define O_SHARED_NIC_WAIT	        O_OPTIONS, "shared-nic-wait"
++#define O_DEBUG_DISPLAY	        O_OPTIONS, "debug-display"
+ 
+ #define O_DEVICE                O_OPTIONS, "device"
+ #define O_OUTPUT                O_OPTIONS, "output"
+@@ -65,6 +71,10 @@
+ #define GET_PCD_RES()           cfg_get_int(O_PCD_RES,        3)
+ #define GET_INTERACTIVE()       cfg_get_bool(O_INTERACTIVE,   1)
+ #define GET_LIBINPUT()          cfg_get_bool(O_LIBINPUT,      0)
++#define GET_REPAINT()           cfg_get_int(O_REPAINT,        2)
++#define GET_REMODESET()         cfg_get_int(O_REMODESET,      0)
++#define GET_SHARED_NIC_WAIT()   cfg_get_int(O_SHARED_NIC_WAIT, 60)
++#define GET_DEBUG_DISPLAY()     cfg_get_bool(O_DEBUG_DISPLAY, 0)
+ 
+ #define GET_OPENGL()       	cfg_get_bool(O_OPENGL,        0)
+ #define GET_PAGEFLIP()       	cfg_get_bool(O_PAGEFLIP,      1)
+diff --git a/gfx.h b/gfx.h
+index 3669b0a..ad86fbb 100644
+--- a/gfx.h
++++ b/gfx.h
+@@ -47,4 +47,8 @@ struct gfxstate {
+     void (*restore_display)(void);
+     void (*cleanup_display)(void);
+     void (*flush_display)(bool second);
++    /* optional: push only scanlines first..last (inclusive) to the display */
++    void (*flush_lines)(int first, int last);
++    /* optional: force a real modeset (crtc off, then on again) */
++    void (*reset_display)(void);
+ };
+diff --git a/meson.build b/meson.build
+index cfd1d0d..62f248f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -29,6 +29,7 @@ input_dep    = dependency('libinput')
+ xkb_dep      = dependency('xkbcommon', required : false)
+ tsm_dep      = dependency('libtsm', required : false)
+ earlyvga_dep = dependency('dbus-1')
++json_dep     = dependency('json-c')
+ 
+ # other library deps
+ cc           = meson.get_compiler('c')
+@@ -113,10 +114,11 @@ early_vga_srcs     = [ 'early_vga.c', 'fb-gui.c', 'desktop.c',
+                  'parseconfig.c', 'fbiconfig.c',
+                  'vt.c', 'kbd.c', 'fbtools.c', 'drmtools.c', 'gfx.c',
+                  'filter.c', 'op.c', 'jpegtools.c',
++                 'netinfo.c', 'netinfo_sys.c', 'ncsi_info.c', 'statusbar.c', 'postcode_map.c',
+                  trans_src, read_srcs ]
+ early_vga_deps     = [ drm_dep, pixman_dep, cairo_dep,
+                  exif_dep, image_deps,
+-                 math_dep, udev_dep, input_dep, earlyvga_dep ]
++                 math_dep, udev_dep, input_dep, earlyvga_dep, json_dep ]
+ 
+ executable('early_vga',
+            sources             : early_vga_srcs,
+@@ -124,6 +126,14 @@ executable('early_vga',
+            include_directories : trans_inc,
+            install             : true)
+ 
++# POST code decode tables for early_vga --postcode-map.
++# Installed below ${datadir}/<project name> on purpose: that is the directory
++# which distribution packaging (e.g. Yocto's default FILES:${PN}) already
++# assigns to the main package, so no extra packaging rule is needed.
++install_data('postcode/postcode-intel.json', 'postcode/postcode-amd.json',
++             'postcode/postcode-none.json',
++             install_dir : get_option('datadir') / meson.project_name())
++
+ # build exiftran
+ exiftr_srcs  = [ 'exiftran.c', 'genthumbnail.c', 'jpegtools.c',
+                  'filter.c', 'op.c', 'readers.c', 'rd/read-jpeg.c',
+diff --git a/ncsi_info.c b/ncsi_info.c
+new file mode 100644
+index 0000000..916cdc8
+--- /dev/null
++++ b/ncsi_info.c
+@@ -0,0 +1,366 @@
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <linux/netlink.h>
++#include <linux/genetlink.h>
++
++#if defined(__has_include) && !defined(NCSI_INFO_USE_COMPAT_UAPI)
++# if __has_include(<linux/ncsi.h>)
++#  include <linux/ncsi.h>
++# else
++#  include "ncsi_uapi_compat.h"
++# endif
++#else
++# include "ncsi_uapi_compat.h"
++#endif
++
++#include "ncsi_info.h"
++
++#define NCSI_FAMILY_NAME     "NCSI"
++#define NEG_CACHE_MS         60000      /* do not ask again for a while if the family is missing */
++#define RECV_TIMEOUT_MS      300
++#define REPLY_MAX            (64 * 1024)
++#define MIN_RECV_ROOM        2048       /* smallest buffer worth calling recv() with */
++
++/* ---------------- netlink attribute walking (bounds checked) ---------------- */
++
++struct nla_iter {
++    const unsigned char *p;
++    int rem;
++};
++
++static void nla_begin(struct nla_iter *it, const void *data, int len)
++{
++    it->p = data;
++    it->rem = len;
++}
++
++/* next attribute: 1 = got one, 0 = end, -1 = malformed */
++static int nla_next(struct nla_iter *it, int *type, const void **data, int *dlen)
++{
++    const struct nlattr *a;
++    int alen;
++
++    if (it->rem == 0)
++        return 0;
++    if (it->rem < (int)NLA_HDRLEN)
++        return -1;
++    a = (const struct nlattr *)it->p;
++    alen = a->nla_len;
++    if (alen < (int)NLA_HDRLEN || alen > it->rem)
++        return -1;
++    *type = a->nla_type & NLA_TYPE_MASK;
++    *data = it->p + NLA_HDRLEN;
++    *dlen = alen - (int)NLA_HDRLEN;
++    {
++        int step = NLA_ALIGN(alen);
++
++        if (step > it->rem)
++            step = it->rem;             /* last attribute may lack padding */
++        it->p += step;
++        it->rem -= step;
++    }
++    return 1;
++}
++
++/* ---------------- parsing the reply ---------------- */
++
++static int parse_channel(const void *data, int len, struct ncsi_state *st)
++{
++    struct nla_iter it;
++    int type, dlen, r;
++    const void *d;
++
++    nla_begin(&it, data, len);
++    while ((r = nla_next(&it, &type, &d, &dlen)) > 0) {
++        if (type == NCSI_CHANNEL_ATTR_LINK_STATE) {
++            uint32_t v;
++
++            if (dlen < 4)
++                return -EBADMSG;
++            memcpy(&v, d, sizeof(v));
++            if (v & 1)                  /* bit 0 of the NC-SI link status */
++                st->any_link = true;
++        } else if (type == NCSI_CHANNEL_ATTR_ACTIVE) {
++            st->any_active = true;
++        }
++    }
++    return r < 0 ? -EBADMSG : 0;
++}
++
++static int parse_package(const void *data, int len, struct ncsi_state *st)
++{
++    struct nla_iter it, ch;
++    int type, dlen, ctype, cdlen, r, rc;
++    const void *d, *cd;
++
++    nla_begin(&it, data, len);
++    while ((r = nla_next(&it, &type, &d, &dlen)) > 0) {
++        if (type != NCSI_PKG_ATTR_CHANNEL_LIST)
++            continue;
++        nla_begin(&ch, d, dlen);
++        while ((r = nla_next(&ch, &ctype, &cd, &cdlen)) > 0) {
++            if (ctype != NCSI_CHANNEL_ATTR)
++                continue;
++            st->nchannels++;
++            rc = parse_channel(cd, cdlen, st);
++            if (rc)
++                return rc;
++        }
++        if (r < 0)
++            return -EBADMSG;
++    }
++    return r < 0 ? -EBADMSG : 0;
++}
++
++int ncsi_parse_dump(const void *buf, size_t len, struct ncsi_state *st)
++{
++    const unsigned char *p = buf;
++    size_t rem = len;
++    bool done = false;
++
++    memset(st, 0, sizeof(*st));
++    while (!done && rem >= NLMSG_HDRLEN) {
++        const struct nlmsghdr *nh = (const struct nlmsghdr *)p;
++        size_t mlen = nh->nlmsg_len, step;
++
++        if (mlen < NLMSG_HDRLEN || mlen > rem)
++            return -EBADMSG;
++        if (nh->nlmsg_type == NLMSG_DONE) {
++            done = true;
++        } else if (nh->nlmsg_type == NLMSG_ERROR) {
++            const struct nlmsgerr *e = NLMSG_DATA(nh);
++
++            if (mlen < NLMSG_LENGTH(sizeof(*e)))
++                return -EBADMSG;
++            if (e->error)
++                return e->error < 0 ? e->error : -EIO;
++        } else if (nh->nlmsg_type >= NLMSG_MIN_TYPE) {
++            /* generic netlink: genlmsghdr, then the attributes */
++            size_t plen = mlen - NLMSG_HDRLEN;
++            struct nla_iter it;
++            int type, dlen, r;
++            const void *d;
++
++            if (plen < GENL_HDRLEN)
++                return -EBADMSG;
++            nla_begin(&it, (const unsigned char *)NLMSG_DATA(nh) + GENL_HDRLEN,
++                      (int)(plen - GENL_HDRLEN));
++            while ((r = nla_next(&it, &type, &d, &dlen)) > 0) {
++                struct nla_iter pk;
++                int ptype, pdlen, rr;
++                const void *pd;
++
++                if (type != NCSI_ATTR_PACKAGE_LIST)
++                    continue;
++                nla_begin(&pk, d, dlen);
++                while ((rr = nla_next(&pk, &ptype, &pd, &pdlen)) > 0) {
++                    if (ptype != NCSI_PKG_ATTR)
++                        continue;
++                    st->npackages++;
++                    r = parse_package(pd, pdlen, st);
++                    if (r)
++                        return r;
++                }
++                if (rr < 0)
++                    return -EBADMSG;
++            }
++            if (r < 0)
++                return -EBADMSG;
++        }
++        step = NLMSG_ALIGN(mlen);
++        if (step > rem)
++            step = rem;
++        p += step;
++        rem -= step;
++    }
++    if (!done && rem != 0)
++        return -EBADMSG;                /* trailing garbage / truncated message */
++    st->available = true;
++    return 0;
++}
++
++/* ---------------- talking to the kernel ---------------- */
++
++static int64_t mono_ms(void)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static size_t put_attr(unsigned char *dst, int type, const void *data, size_t len)
++{
++    struct nlattr *a = (struct nlattr *)dst;
++
++    a->nla_type = type;
++    a->nla_len = NLA_HDRLEN + len;
++    memcpy(dst + NLA_HDRLEN, data, len);
++    memset(dst + NLA_HDRLEN + len, 0, NLA_ALIGN(len) - len);
++    return NLA_HDRLEN + NLA_ALIGN(len);
++}
++
++/* send 'req', collect the reply until NLMSG_DONE / NLMSG_ERROR / a single answer */
++static ssize_t transact(int fd, const void *req, size_t reqlen, bool dump,
++                        unsigned char *out, size_t outmax)
++{
++    struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
++    size_t total = 0;
++
++    if (sendto(fd, req, reqlen, 0, (struct sockaddr *)&kernel, sizeof(kernel)) < 0)
++        return -errno;
++    for (;;) {
++        ssize_t n;
++        const unsigned char *p;
++        size_t rem;
++        bool end = false;
++
++        size_t room = outmax - total;
++
++        if (room < MIN_RECV_ROOM)
++            return -EMSGSIZE;
++        /* MSG_TRUNC: the return value is the real size, even if it did not fit */
++        n = recv(fd, out + total, room, MSG_TRUNC);
++        if (n < 0)
++            return -errno;              /* EAGAIN = timeout */
++        if (n == 0)
++            return -ECONNRESET;
++        if ((size_t)n > room)
++            return -EMSGSIZE;
++        p = out + total;
++        rem = (size_t)n;
++        total += (size_t)n;
++        while (rem >= NLMSG_HDRLEN) {
++            const struct nlmsghdr *nh = (const struct nlmsghdr *)p;
++            size_t step;
++
++            if (nh->nlmsg_len < NLMSG_HDRLEN || nh->nlmsg_len > rem)
++                break;
++            if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR ||
++                !dump)
++                end = true;
++            step = NLMSG_ALIGN(nh->nlmsg_len);
++            if (step > rem)
++                step = rem;
++            p += step;
++            rem -= step;
++        }
++        if (end)
++            return (ssize_t)total;
++    }
++}
++
++static int resolve_family(int fd, uint16_t *id)
++{
++    unsigned char req[128], rep[8192];
++    struct nlmsghdr *nh = (struct nlmsghdr *)req;
++    struct genlmsghdr *gh = (struct genlmsghdr *)(req + NLMSG_HDRLEN);
++    size_t len = NLMSG_HDRLEN + GENL_HDRLEN;
++    ssize_t n;
++    const unsigned char *p;
++    size_t rem;
++
++    memset(req, 0, sizeof(req));
++    nh->nlmsg_type = GENL_ID_CTRL;
++    nh->nlmsg_flags = NLM_F_REQUEST;
++    nh->nlmsg_seq = 1;
++    gh->cmd = CTRL_CMD_GETFAMILY;
++    gh->version = 1;
++    len += put_attr(req + len, CTRL_ATTR_FAMILY_NAME, NCSI_FAMILY_NAME,
++                    sizeof(NCSI_FAMILY_NAME));
++    nh->nlmsg_len = len;
++
++    n = transact(fd, req, len, false, rep, sizeof(rep));
++    if (n < 0)
++        return (int)n;
++    p = rep;
++    rem = (size_t)n;
++    while (rem >= NLMSG_HDRLEN) {
++        const struct nlmsghdr *rh = (const struct nlmsghdr *)p;
++        size_t step;
++
++        if (rh->nlmsg_len < NLMSG_HDRLEN || rh->nlmsg_len > rem)
++            return -EBADMSG;
++        if (rh->nlmsg_type == NLMSG_ERROR) {
++            const struct nlmsgerr *e = NLMSG_DATA(rh);
++
++            if (rh->nlmsg_len < NLMSG_LENGTH(sizeof(*e)))
++                return -EBADMSG;
++            return e->error ? e->error : -EBADMSG;
++        }
++        if (rh->nlmsg_type == GENL_ID_CTRL &&
++            rh->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN) {
++            struct nla_iter it;
++            int type, dlen, r;
++            const void *d;
++
++            nla_begin(&it, (const unsigned char *)NLMSG_DATA(rh) + GENL_HDRLEN,
++                      (int)(rh->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN));
++            while ((r = nla_next(&it, &type, &d, &dlen)) > 0)
++                if (type == CTRL_ATTR_FAMILY_ID && dlen >= 2) {
++                    memcpy(id, d, sizeof(*id));
++                    return 0;
++                }
++            return -EBADMSG;
++        }
++        step = NLMSG_ALIGN(rh->nlmsg_len);
++        if (step > rem)
++            step = rem;
++        p += step;
++        rem -= step;
++    }
++    return -EBADMSG;
++}
++
++int ncsi_query(unsigned int ifindex, struct ncsi_state *st)
++{
++    static uint16_t family;
++    static int64_t missing_until;
++    static unsigned char rep[REPLY_MAX];
++    unsigned char req[64];
++    struct nlmsghdr *nh = (struct nlmsghdr *)req;
++    struct genlmsghdr *gh = (struct genlmsghdr *)(req + NLMSG_HDRLEN);
++    struct timeval tv = { 0, RECV_TIMEOUT_MS * 1000 };
++    uint32_t idx = ifindex;
++    size_t len = NLMSG_HDRLEN + GENL_HDRLEN;
++    int fd, rc;
++    ssize_t n;
++
++    memset(st, 0, sizeof(*st));
++    if (!family && missing_until && mono_ms() < missing_until)
++        return -ENOENT;
++    fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
++    if (fd < 0)
++        return -errno;
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    if (!family) {
++        rc = resolve_family(fd, &family);
++        if (rc) {
++            family = 0;
++            missing_until = mono_ms() + NEG_CACHE_MS;
++            close(fd);
++            return rc;
++        }
++    }
++
++    memset(req, 0, sizeof(req));
++    nh->nlmsg_type = family;
++    nh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
++    nh->nlmsg_seq = 2;
++    gh->cmd = NCSI_CMD_PKG_INFO;
++    gh->version = 0;
++    len += put_attr(req + len, NCSI_ATTR_IFINDEX, &idx, sizeof(idx));
++    nh->nlmsg_len = len;
++
++    n = transact(fd, req, len, true, rep, sizeof(rep));
++    close(fd);
++    if (n < 0)
++        return (int)n;
++    return ncsi_parse_dump(rep, (size_t)n, st);
++}
+diff --git a/ncsi_info.h b/ncsi_info.h
+new file mode 100644
+index 0000000..f4c3423
+--- /dev/null
++++ b/ncsi_info.h
+@@ -0,0 +1,46 @@
++/*
++ * ncsi_info - what the kernel's NC-SI stack knows about a shared NIC.
++ *
++ * The ftgmac100 driver switches the carrier on as soon as an NC-SI interface
++ * is started, whether or not a NIC answers on the sideband bus.  The network
++ * layer (IFF_RUNNING, operstate, carrier) therefore says nothing about an
++ * NC-SI interface.  What does tell is the NC-SI stack itself: it lists the
++ * packages and channels it discovered, and for each channel the link state.
++ * That list is available over generic netlink (family "NCSI", command
++ * NCSI_CMD_PKG_INFO).
++ */
++#ifndef NCSI_INFO_H
++#define NCSI_INFO_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++struct ncsi_state {
++    bool available;         /* the kernel answered, the counters are valid */
++    int npackages;          /* packages the NC-SI stack discovered */
++    int nchannels;          /* channels in those packages */
++    bool any_link;          /* at least one channel reports link up */
++    bool any_active;        /* at least one channel is the active one */
++
++    /* not filled in by this module: the caller adds its own context */
++    int64_t up_for_ms;      /* how long the interface has been seen up */
++    int64_t wait_ms;        /* how long "nothing found" still counts as probing */
++};
++
++/*
++ * Parse the (concatenated) generic netlink reply of an NCSI_CMD_PKG_INFO
++ * dump.  Pure function.  Returns 0 and fills *st (available = true), or a
++ * negative errno: the one carried by an NLMSG_ERROR, or -EBADMSG when the
++ * data is malformed or truncated.
++ */
++int ncsi_parse_dump(const void *buf, size_t len, struct ncsi_state *st);
++
++/*
++ * Ask the kernel about interface 'ifindex'.  0 on success; a negative errno
++ * when the answer cannot be had (no NC-SI support in the kernel: -ENOENT,
++ * not an NC-SI interface: -ENODEV, ...).  *st is always initialised.
++ */
++int ncsi_query(unsigned int ifindex, struct ncsi_state *st);
++
++#endif
+diff --git a/ncsi_uapi_compat.h b/ncsi_uapi_compat.h
+new file mode 100644
+index 0000000..3e8ce8e
+--- /dev/null
++++ b/ncsi_uapi_compat.h
+@@ -0,0 +1,65 @@
++/*
++ * Copy of the NC-SI generic netlink UAPI (linux/ncsi.h), used only when the
++ * toolchain's kernel headers do not have it.  The numeric values are part of
++ * the stable kernel ABI.  Keep the include guard identical to the kernel's.
++ */
++#ifndef __UAPI_NCSI_NETLINK_H__
++#define __UAPI_NCSI_NETLINK_H__
++
++enum ncsi_nl_commands {
++	NCSI_CMD_UNSPEC,
++	NCSI_CMD_PKG_INFO,
++	NCSI_CMD_SET_INTERFACE,
++	NCSI_CMD_CLEAR_INTERFACE,
++	NCSI_CMD_SEND_CMD,
++	NCSI_CMD_SET_PACKAGE_MASK,
++	NCSI_CMD_SET_CHANNEL_MASK,
++
++	__NCSI_CMD_AFTER_LAST,
++	NCSI_CMD_MAX = __NCSI_CMD_AFTER_LAST - 1
++};
++
++enum ncsi_nl_attrs {
++	NCSI_ATTR_UNSPEC,
++	NCSI_ATTR_IFINDEX,
++	NCSI_ATTR_PACKAGE_LIST,
++	NCSI_ATTR_PACKAGE_ID,
++	NCSI_ATTR_CHANNEL_ID,
++	NCSI_ATTR_DATA,
++	NCSI_ATTR_MULTI_FLAG,
++	NCSI_ATTR_PACKAGE_MASK,
++	NCSI_ATTR_CHANNEL_MASK,
++
++	__NCSI_ATTR_AFTER_LAST,
++	NCSI_ATTR_MAX = __NCSI_ATTR_AFTER_LAST - 1
++};
++
++enum ncsi_nl_pkg_attrs {
++	NCSI_PKG_ATTR_UNSPEC,
++	NCSI_PKG_ATTR,
++	NCSI_PKG_ATTR_ID,
++	NCSI_PKG_ATTR_FORCED,
++	NCSI_PKG_ATTR_CHANNEL_LIST,
++
++	__NCSI_PKG_ATTR_AFTER_LAST,
++	NCSI_PKG_ATTR_MAX = __NCSI_PKG_ATTR_AFTER_LAST - 1
++};
++
++enum ncsi_nl_channel_attrs {
++	NCSI_CHANNEL_ATTR_UNSPEC,
++	NCSI_CHANNEL_ATTR,
++	NCSI_CHANNEL_ATTR_ID,
++	NCSI_CHANNEL_ATTR_VERSION_MAJOR,
++	NCSI_CHANNEL_ATTR_VERSION_MINOR,
++	NCSI_CHANNEL_ATTR_VERSION_STR,
++	NCSI_CHANNEL_ATTR_LINK_STATE,
++	NCSI_CHANNEL_ATTR_ACTIVE,
++	NCSI_CHANNEL_ATTR_FORCED,
++	NCSI_CHANNEL_ATTR_VLAN_LIST,
++	NCSI_CHANNEL_ATTR_VLAN_ID,
++
++	__NCSI_CHANNEL_ATTR_AFTER_LAST,
++	NCSI_CHANNEL_ATTR_MAX = __NCSI_CHANNEL_ATTR_AFTER_LAST - 1
++};
++
++#endif /* __UAPI_NCSI_NETLINK_H__ */
+diff --git a/netinfo.c b/netinfo.c
+new file mode 100644
+index 0000000..22a871b
+--- /dev/null
++++ b/netinfo.c
+@@ -0,0 +1,151 @@
++#include <ctype.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "netinfo.h"
++
++#define MAX_CANDIDATES 32
++
++/* "eth12" -> 12, anything else -> -1 */
++static long eth_number(const char *name)
++{
++    char *end;
++    long n;
++
++    if (strncmp(name, "eth", 3) != 0 || !isdigit((unsigned char)name[3]))
++        return -1;
++    n = strtol(name + 3, &end, 10);
++    if (*end != '\0' || n < 0 || n > 9999)
++        return -1;
++    return n;
++}
++
++int net_select_names(char cand[][NET_NAME_LEN], int n,
++                     char sel[NET_MAX_ROWS][NET_NAME_LEN])
++{
++    int idx[MAX_CANDIDATES], nidx = 0, i, j, out = 0, bond = -1;
++
++    for (i = 0; i < n && i < MAX_CANDIDATES; i++) {
++        if (eth_number(cand[i]) >= 0)
++            idx[nidx++] = i;
++        else if (strcmp(cand[i], "bond0") == 0)
++            bond = i;
++    }
++    /* insertion sort by interface number */
++    for (i = 1; i < nidx; i++) {
++        int v = idx[i];
++
++        for (j = i - 1; j >= 0 &&
++                        eth_number(cand[idx[j]]) > eth_number(cand[v]); j--)
++            idx[j + 1] = idx[j];
++        idx[j + 1] = v;
++    }
++    for (i = 0; i < nidx && out < NET_MAX_ROWS; i++)
++        snprintf(sel[out++], NET_NAME_LEN, "%s", cand[idx[i]]);
++    if (bond >= 0 && out < NET_MAX_ROWS)
++        snprintf(sel[out++], NET_NAME_LEN, "%s", cand[bond]);
++    return out;
++}
++
++int net_dhcp_enum_to_v4(const char *s)
++{
++    const char *p;
++
++    if (!s)
++        return -1;
++    p = strrchr(s, '.');
++    p = p ? p + 1 : s;
++    if (!strcmp(p, "v4") || !strcmp(p, "both") || !strcmp(p, "v4v6stateless"))
++        return 1;
++    if (!strcmp(p, "none") || !strcmp(p, "v6") || !strcmp(p, "v6stateless"))
++        return 0;
++    return -1;
++}
++
++static bool is_link_local(const char *ip)
++{
++    return strncmp(ip, "169.254.", 8) == 0;
++}
++
++static void fill_row(struct net_row *r, const char *name,
++                     const struct net_ops *ops, int64_t uptime_ms)
++{
++    struct net_raw raw;
++    struct ncsi_state ns;
++    bool shared;
++    int dhcp, rc, kind;
++
++    memset(&raw, 0, sizeof(raw));
++    memset(&ns, 0, sizeof(ns));
++    rc = ops->read(ops->ctx, name, &raw);
++    kind = ops->ncsi ? ops->ncsi(ops->ctx, name, &ns) : NET_NCSI_NOT_SHARED;
++    shared = kind == NET_NCSI_OK;
++
++    snprintf(r->name, sizeof(r->name), "%.*s", NET_NAME_LEN - 1, name);
++    snprintf(r->mac, sizeof(r->mac), "%s", (rc == 0 && raw.has_mac) ? raw.mac : NET_TXT_NA);
++
++    /*
++     * A shared NIC which did not answer on the NC-SI bus: there is no NIC, so
++     * there is nothing to configure and no address of it to show.  Mode and
++     * MAC are left empty (the column keeps its width, the layout stays put).
++     */
++    if (shared && rc == 0 && raw.up && (ns.npackages == 0 || ns.nchannels == 0)) {
++        snprintf(r->ip, sizeof(r->ip), "%s",
++                 ns.up_for_ms < ns.wait_ms ? NET_TXT_DETECT_NIC : NET_TXT_NO_SHARED);
++        r->mode[0] = '\0';
++        r->mac[0] = '\0';
++        return;
++    }
++
++    dhcp = ops->dhcp_v4 ? ops->dhcp_v4(ops->ctx, name) : -1;
++    snprintf(r->mode, sizeof(r->mode), "%s",
++             dhcp > 0 ? "(DHCP)" : dhcp == 0 ? "(Static)" : "(?)");
++
++    if (rc != 0 || !raw.up) {
++        snprintf(r->ip, sizeof(r->ip), "%s", NET_TXT_DOWN);
++    } else if (shared ? !ns.any_link : !raw.running) {
++        /*
++         * No link.  For a shared NIC the NC-SI channels say so (IFF_RUNNING is
++         * always set there).  Otherwise: no cable, or the link is still
++         * coming up.
++         */
++        snprintf(r->ip, sizeof(r->ip), "%s",
++                 (shared || uptime_ms >= NET_LINK_GRACE_MS) ? NET_TXT_NOCABLE
++                                                            : NET_TXT_DETECTING);
++    } else if (!raw.has_ip || (dhcp > 0 && is_link_local(raw.ip))) {
++        /* DHCP without a lease may leave a link-local address behind */
++        snprintf(r->ip, sizeof(r->ip), "%s", NET_TXT_NA);
++    } else {
++        snprintf(r->ip, sizeof(r->ip), "%s", raw.ip);
++    }
++}
++
++void net_collect(const struct net_ops *ops, int64_t uptime_ms,
++                 struct net_info *out)
++{
++    char cand[MAX_CANDIDATES][NET_NAME_LEN];
++    char sel[NET_MAX_ROWS][NET_NAME_LEN];
++    int n, nsel, i;
++
++    memset(out, 0, sizeof(*out));
++    n = ops->list(ops->ctx, cand, MAX_CANDIDATES);
++    if (n < 0)
++        n = 0;
++    nsel = net_select_names(cand, n, sel);
++    for (i = 0; i < nsel; i++)
++        fill_row(&out->row[i], sel[i], ops, uptime_ms);
++    out->nrows = nsel;
++}
++
++bool net_info_equal(const struct net_info *a, const struct net_info *b)
++{
++    int i;
++
++    if (a->nrows != b->nrows)
++        return false;
++    for (i = 0; i < a->nrows; i++)
++        if (memcmp(&a->row[i], &b->row[i], sizeof(a->row[i])) != 0)
++            return false;
++    return true;
++}
+diff --git a/netinfo.h b/netinfo.h
+new file mode 100644
+index 0000000..1e89b93
+--- /dev/null
++++ b/netinfo.h
+@@ -0,0 +1,94 @@
++/*
++ * netinfo - collect and format the network status shown in the early_vga
++ * status bar.
++ *
++ * This file only contains the pure logic (which interfaces are shown, in
++ * which order, and what the text of each field is).  Everything which
++ * touches the system (sysfs, ioctl, D-Bus) is behind struct net_ops, see
++ * netinfo_sys.[ch], so the logic can be tested without any hardware.
++ */
++#ifndef NETINFO_H
++#define NETINFO_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "ncsi_info.h"
++
++#define NET_MAX_ROWS      4         /* at most this many interfaces are shown */
++#define NET_NAME_LEN      16
++#define NET_LINK_GRACE_MS 10000     /* after start, give the link time to come up */
++
++/* texts used instead of an IP address */
++#define NET_TXT_NA        "N/A"
++#define NET_TXT_NOCABLE   "Cable Not Present"
++#define NET_TXT_DETECTING "Detecting link..."
++#define NET_TXT_DOWN      "Interface Down"
++#define NET_TXT_NONE      "No network interface"
++#define NET_TXT_NO_SHARED "Shared-NIC not detected"   /* longest text: sets the IP column width */
++#define NET_TXT_DETECT_NIC "Detecting NIC..."
++
++struct net_row {                    /* ready to display */
++    char name[NET_NAME_LEN];
++    char ip[32];                    /* IPv4 address or one of the texts above */
++    char mode[10];                  /* "(Static)", "(DHCP)" or "(?)" */
++    char mac[20];
++};
++
++struct net_info {
++    int nrows;                      /* 0: no usable interface */
++    struct net_row row[NET_MAX_ROWS];
++};
++
++/* raw facts about one interface */
++struct net_raw {
++    bool up;                        /* IFF_UP: administratively enabled */
++    bool running;                   /* IFF_RUNNING: link / cable present */
++    bool has_ip;
++    char ip[16];
++    bool has_mac;
++    char mac[18];
++};
++
++struct net_ops {
++    /* names of all interfaces which exist; returns how many (<= max) */
++    int (*list)(void *ctx, char names[][NET_NAME_LEN], int max);
++    /* read the raw facts of one interface, 0 on success */
++    int (*read)(void *ctx, const char *name, struct net_raw *raw);
++    /* is IPv4 configured by DHCP?  1 = yes, 0 = no (static), -1 = unknown */
++    int (*dhcp_v4)(void *ctx, const char *name);
++    /*
++     * Optional.  Is this interface a shared NIC reached over NC-SI, and what
++     * does the NC-SI stack say about it?  The network layer cannot tell: the
++     * driver switches the carrier on for an NC-SI interface no matter whether
++     * a NIC answers.
++     *   NET_NCSI_OK          it is, *st is valid
++     *   NET_NCSI_NOT_SHARED  it is not a shared NIC
++     *   NET_NCSI_UNAVAILABLE it is, but the NC-SI stack cannot be asked
++     */
++    int (*ncsi)(void *ctx, const char *name, struct ncsi_state *st);
++    void *ctx;
++};
++
++#define NET_NCSI_OK           0
++#define NET_NCSI_NOT_SHARED   1
++#define NET_NCSI_UNAVAILABLE (-1)
++
++/*
++ * Pick the interfaces to show: eth0, eth1, ... in numeric order, then
++ * bond0 (if it exists), at most NET_MAX_ROWS of them.  Returns the count.
++ */
++int net_select_names(char cand[][NET_NAME_LEN], int n,
++                     char sel[NET_MAX_ROWS][NET_NAME_LEN]);
++
++/* xyz.openbmc_project.Network.EthernetInterface.DHCPConf.* -> 1/0/-1 */
++int net_dhcp_enum_to_v4(const char *dhcpconf);
++
++/* uptime_ms: time since start, used for the link-up grace period */
++void net_collect(const struct net_ops *ops, int64_t uptime_ms,
++                 struct net_info *out);
++
++bool net_info_equal(const struct net_info *a, const struct net_info *b);
++
++#endif
+diff --git a/netinfo_sys.c b/netinfo_sys.c
+new file mode 100644
+index 0000000..032aec8
+--- /dev/null
++++ b/netinfo_sys.c
+@@ -0,0 +1,598 @@
++#include <arpa/inet.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fnmatch.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "netinfo_sys.h"
++#include "ncsi_info.h"
++
++#define NETWORK_SERVICE   "xyz.openbmc_project.Network"
++#define NETWORK_PATH      "/xyz/openbmc_project/network/"
++#define ETH_INTERFACE     "xyz.openbmc_project.Network.EthernetInterface"
++
++int net_sys_debug;
++const char *net_sys_sysfs_root = "/sys/class/net";
++const char *const *net_sys_netd_dirs;
++
++static void nlog(const char *fmt, ...)
++{
++    va_list ap;
++
++    if (!net_sys_debug)
++        return;
++    fputs("net: ", stderr);
++    va_start(ap, fmt);
++    vfprintf(stderr, fmt, ap);
++    va_end(ap);
++    fputc('\n', stderr);
++}
++
++static int64_t mono_ms(void)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int sys_list(void *ctx, char names[][NET_NAME_LEN], int max)
++{
++    DIR *d = opendir(net_sys_sysfs_root);
++    struct dirent *de;
++    int n = 0;
++
++    (void)ctx;
++    if (!d)
++        return 0;
++    while ((de = readdir(d)) != NULL && n < max) {
++        if (de->d_name[0] == '.' || strlen(de->d_name) >= NET_NAME_LEN)
++            continue;
++        snprintf(names[n++], NET_NAME_LEN, "%.*s", NET_NAME_LEN - 1, de->d_name);
++    }
++    closedir(d);
++    return n;
++}
++
++static struct net_sys_track *track_slot(struct net_sys *s, const char *name)
++{
++    size_t i, n = sizeof(s->track) / sizeof(s->track[0]);
++
++    for (i = 0; i < n; i++)
++        if (s->track[i].name[0] && !strcmp(s->track[i].name, name))
++            return &s->track[i];
++    for (i = 0; i < n; i++)
++        if (!s->track[i].name[0]) {
++            snprintf(s->track[i].name, NET_NAME_LEN, "%.*s", NET_NAME_LEN - 1, name);
++            s->track[i].is_ncsi = -1;
++            return &s->track[i];
++        }
++    /* more names than slots: recycle one, and start it from scratch */
++    memset(&s->track[0], 0, sizeof(s->track[0]));
++    snprintf(s->track[0].name, NET_NAME_LEN, "%.*s", NET_NAME_LEN - 1, name);
++    s->track[0].is_ncsi = -1;
++    return &s->track[0];
++}
++
++static int sys_read(void *ctx, const char *name, struct net_raw *raw)
++{
++    struct net_sys *s = ctx;
++    struct ifreq ifr;
++    const unsigned char *m;
++
++    if (s->fd < 0)
++        return -1;
++    memset(raw, 0, sizeof(*raw));
++
++    memset(&ifr, 0, sizeof(ifr));
++    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
++    if (ioctl(s->fd, SIOCGIFFLAGS, &ifr) < 0)
++        return -1;                      /* interface is gone */
++    raw->up = ifr.ifr_flags & IFF_UP;
++    raw->running = ifr.ifr_flags & IFF_RUNNING;
++    {
++        struct net_sys_track *t = track_slot(s, name);
++
++        if (!raw->up)
++            t->up_since = 0;
++        else if (!t->up_since)
++            t->up_since = mono_ms();    /* first time we see it up */
++    }
++
++    memset(&ifr, 0, sizeof(ifr));
++    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
++    if (ioctl(s->fd, SIOCGIFHWADDR, &ifr) == 0) {
++        m = (const unsigned char *)ifr.ifr_hwaddr.sa_data;
++        snprintf(raw->mac, sizeof(raw->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
++                 m[0], m[1], m[2], m[3], m[4], m[5]);
++        raw->has_mac = true;
++    }
++
++    memset(&ifr, 0, sizeof(ifr));
++    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
++    ifr.ifr_addr.sa_family = AF_INET;
++    if (ioctl(s->fd, SIOCGIFADDR, &ifr) == 0 &&
++        inet_ntop(AF_INET, &((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr,
++                  raw->ip, sizeof(raw->ip)))
++        raw->has_ip = true;
++    return 0;
++}
++
++/*
++ * Properties.Get(EthernetInterface, <prop>).  Returns the reply, or NULL.
++ * *down: the network service does not answer at all, do not ask again soon.
++ * *absent: the service answered but has no such property (another phosphor-
++ *          networkd version), so a different property is worth a try.
++ */
++static DBusMessage *get_eth_property(DBusConnection *bus, const char *name,
++                                     const char *prop, bool *down, bool *absent)
++{
++    char path[96];
++    const char *iface = ETH_INTERFACE;
++    DBusMessage *msg, *reply;
++    DBusError err;
++
++    snprintf(path, sizeof(path), NETWORK_PATH "%s", name);
++    msg = dbus_message_new_method_call(NETWORK_SERVICE, path,
++                                       "org.freedesktop.DBus.Properties", "Get");
++    if (!msg)
++        return NULL;
++    dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface,
++                             DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID);
++    dbus_error_init(&err);
++    reply = dbus_connection_send_with_reply_and_block(bus, msg,
++                                                      NET_DBUS_TIMEOUT_MS, &err);
++    dbus_message_unref(msg);
++    if (!reply) {
++        nlog("%s: D-Bus Get(%s, %s) failed: %s: %s", name, path, prop,
++             err.name ? err.name : "?", err.message ? err.message : "");
++        if (err.name && (!strcmp(err.name, DBUS_ERROR_SERVICE_UNKNOWN) ||
++                         !strcmp(err.name, DBUS_ERROR_NAME_HAS_NO_OWNER) ||
++                         !strcmp(err.name, DBUS_ERROR_NO_REPLY)))
++            *down = true;
++        else if (err.name && (!strcmp(err.name, DBUS_ERROR_UNKNOWN_PROPERTY) ||
++                              !strcmp(err.name, DBUS_ERROR_UNKNOWN_INTERFACE) ||
++                              !strcmp(err.name, DBUS_ERROR_INVALID_ARGS)))
++            *absent = true;
++        dbus_error_free(&err);
++    }
++    return reply;
++}
++
++/*
++ * Is IPv4 configured by DHCP?  1 / 0 / -1 (unknown).
++ *
++ * phosphor-dbus-interfaces has deprecated the DHCPEnabled enum in favour of
++ * the booleans DHCP4 / DHCP6, so the boolean is tried first and the enum is
++ * the fallback for older images.
++ */
++static int query_dhcp_v4(DBusConnection *bus, const char *name, bool *down)
++{
++    bool absent = false;
++    DBusMessage *reply;
++    DBusMessageIter it, var;
++    const char *val = NULL;
++    int ret = -1;
++
++    reply = get_eth_property(bus, name, "DHCP4", down, &absent);
++    if (reply) {
++        if (dbus_message_iter_init(reply, &it) &&
++            dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
++            dbus_message_iter_recurse(&it, &var);
++            if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_BOOLEAN) {
++                dbus_bool_t b = 0;
++
++                dbus_message_iter_get_basic(&var, &b);
++                ret = b ? 1 : 0;
++                nlog("%s: D-Bus DHCP4 = %s -> %d", name, b ? "true" : "false", ret);
++            } else {
++                nlog("%s: D-Bus DHCP4 has unexpected type '%c'", name,
++                     dbus_message_iter_get_arg_type(&var));
++            }
++        }
++        dbus_message_unref(reply);
++        if (ret >= 0)
++            return ret;
++        absent = true;                  /* unusable: try the enum as well */
++    }
++    if (*down || !absent)
++        return -1;                      /* service gone, or no such object */
++
++    reply = get_eth_property(bus, name, "DHCPEnabled", down, &absent);
++    if (!reply)
++        return -1;
++    if (dbus_message_iter_init(reply, &it) &&
++        dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
++        dbus_message_iter_recurse(&it, &var);
++        if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_STRING) {
++            dbus_message_iter_get_basic(&var, &val);
++            ret = net_dhcp_enum_to_v4(val);
++            nlog("%s: D-Bus DHCPEnabled = %s -> %d", name, val, ret);
++        } else {
++            nlog("%s: D-Bus DHCPEnabled has unexpected type '%c'", name,
++                 dbus_message_iter_get_arg_type(&var));
++        }
++    } else {
++        nlog("%s: D-Bus reply is not a variant", name);
++    }
++    dbus_message_unref(reply);
++    return ret;
++}
++
++/* ---- fallback: systemd-networkd configuration files ---- */
++
++static const char *const default_netd_dirs[] = {
++    "/etc/systemd/network", "/run/systemd/network",
++    "/usr/lib/systemd/network", "/lib/systemd/network", NULL
++};
++
++static char *strip(char *s)
++{
++    char *e;
++
++    while (*s == ' ' || *s == '\t')
++        s++;
++    e = s + strlen(s);
++    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r'))
++        e--;
++    *e = '\0';
++    return s;
++}
++
++/* DHCP= value: 1 = IPv4 DHCP, 0 = no IPv4 DHCP, -1 = not understood */
++static int netd_dhcp_value(const char *v)
++{
++    static const char *const yes[] = { "yes", "true", "1", "on", "ipv4", NULL };
++    static const char *const no[]  = { "no", "false", "0", "off", "ipv6", NULL };
++    int i;
++
++    if (!*v)
++        return 0;                       /* empty resets to the default, "no" */
++    for (i = 0; yes[i]; i++)
++        if (!strcasecmp(v, yes[i]))
++            return 1;
++    for (i = 0; no[i]; i++)
++        if (!strcasecmp(v, no[i]))
++            return 0;
++    return -1;
++}
++
++/* [Match] lists (Name=, Type=, Kind=): globs, a leading '!' inverts the test */
++static bool netd_list_matches(const char *list, const char *value)
++{
++    char buf[512], *p = buf, *tok, *save = NULL;
++    bool inv = false, hit = false;
++
++    snprintf(buf, sizeof(buf), "%s", list);
++    while (*p == ' ')
++        p++;
++    if (*p == '!') {
++        inv = true;
++        p++;
++    }
++    for (tok = strtok_r(p, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save))
++        if (fnmatch(tok, value, 0) == 0)
++            hit = true;
++    return inv ? !hit : hit;
++}
++
++/* 1 = the file applies to ifname (*dhcp is set), 0 = it does not, -1 = cannot tell */
++static int netd_file(const char *path, const char *ifname, int *dhcp)
++{
++    enum { S_NONE, S_MATCH, S_NETWORK, S_OTHER } sec = S_NONE;
++    char line[512], names[512] = "", types[256] = "", kinds[256] = "", wlans[256] = "";
++    bool unsupported = false;
++    int d = 0;                          /* systemd default: DHCP=no */
++    FILE *f = fopen(path, "r");
++
++    if (!f)
++        return -1;
++    while (fgets(line, sizeof(line), f)) {
++        char *s, *eq, *key, *val;
++
++        if (!strchr(line, '\n') && !feof(f)) {     /* overlong line: skip it */
++            int ch;
++
++            while ((ch = fgetc(f)) != EOF && ch != '\n')
++                ;
++            continue;
++        }
++        s = strip(line);
++        if (*s == '\0' || *s == '#' || *s == ';')
++            continue;
++        if (*s == '[') {
++            sec = !strcasecmp(s, "[Match]") ? S_MATCH :
++                  !strcasecmp(s, "[Network]") ? S_NETWORK : S_OTHER;
++            continue;
++        }
++        eq = strchr(s, '=');
++        if (!eq)
++            continue;
++        *eq = '\0';
++        key = strip(s);
++        val = strip(eq + 1);
++        if (sec == S_MATCH) {
++            char *buf = NULL;
++            size_t sz = 0;
++
++            if (!strcasecmp(key, "Name")) {
++                buf = names; sz = sizeof(names);
++            } else if (!strcasecmp(key, "Type")) {
++                buf = types; sz = sizeof(types);
++            } else if (!strcasecmp(key, "Kind")) {
++                buf = kinds; sz = sizeof(kinds);
++            } else if (!strcasecmp(key, "WLANInterfaceType")) {
++                buf = wlans; sz = sizeof(wlans);
++            } else {
++                unsupported = true;     /* Driver=, MACAddress=, Path= ... */
++            }
++            if (buf) {
++                if (!*val)
++                    buf[0] = '\0';     /* an empty assignment clears the list */
++                else
++                    snprintf(buf + strlen(buf), sz - strlen(buf), "%s%s",
++                             buf[0] ? " " : "", val);
++            }
++        } else if (sec == S_NETWORK && !strcasecmp(key, "DHCP")) {
++            int v = netd_dhcp_value(val);
++
++            if (v >= 0)
++                d = v;                  /* the last assignment wins */
++        }
++    }
++    fclose(f);
++    /*
++     * Conditions we can decide.  Every Match condition has to hold, so one
++     * which does not hold is enough to know that the file is not for us,
++     * whatever other conditions it has.  ethN is an ethernet device
++     * (no kind, not wlan); bondN is a bond.
++     */
++    {
++        bool bond = !strncmp(ifname, "bond", 4);
++
++        if (names[0] && !netd_list_matches(names, ifname))
++            return 0;
++        if (types[0] && !netd_list_matches(types, bond ? "bond" : "ether"))
++            return 0;
++        if (kinds[0] && !netd_list_matches(kinds, bond ? "bond" : ""))
++            return 0;
++        if (wlans[0] && !netd_list_matches(wlans, ""))
++            return 0;
++    }
++    if (unsupported)
++        return -1;
++    *dhcp = d;
++    return 1;
++}
++
++struct netd_entry {
++    char base[128];
++    char path[384];
++    bool masked;
++};
++
++static int netd_cmp(const void *a, const void *b)
++{
++    return strcmp(((const struct netd_entry *)a)->base,
++                  ((const struct netd_entry *)b)->base);
++}
++
++int net_sys_networkd_dhcp_v4(const char *ifname, const char *const *dirs)
++{
++    struct netd_entry e[64];
++    int n = 0, i, d, dhcp = 0, r;
++
++    if (!dirs)
++        dirs = net_sys_netd_dirs ? net_sys_netd_dirs : default_netd_dirs;
++    for (d = 0; dirs[d]; d++) {
++        DIR *dir = opendir(dirs[d]);
++        struct dirent *de;
++
++        if (!dir)
++            continue;
++        while ((de = readdir(dir)) != NULL) {
++            size_t len = strlen(de->d_name);
++            struct stat st;
++            bool dup = false;
++
++            if (len <= 8 || strcmp(de->d_name + len - 8, ".network") != 0 ||
++                len >= sizeof(e[0].base))
++                continue;
++            for (i = 0; i < n; i++)     /* same name in a higher priority dir */
++                if (!strcmp(e[i].base, de->d_name))
++                    dup = true;
++            if (dup || n >= 64)
++                continue;
++            if (snprintf(e[n].base, sizeof(e[n].base), "%s", de->d_name) >=
++                (int)sizeof(e[n].base))
++                continue;
++            if (snprintf(e[n].path, sizeof(e[n].path), "%s/%s", dirs[d],
++                         de->d_name) >= (int)sizeof(e[n].path))
++                continue;               /* never open a truncated path */
++            /* a link to /dev/null, or an empty file, masks the file */
++            e[n].masked = stat(e[n].path, &st) == 0 &&
++                          (S_ISCHR(st.st_mode) || st.st_size == 0);
++            n++;
++        }
++        closedir(dir);
++    }
++    qsort(e, n, sizeof(e[0]), netd_cmp);   /* lexical order, first match wins */
++    for (i = 0; i < n; i++) {
++        if (e[i].masked)
++            continue;
++        r = netd_file(e[i].path, ifname, &dhcp);
++        if (r == 1) {
++            nlog("%s: %s says DHCP=%s", ifname, e[i].path, dhcp ? "IPv4" : "no");
++            return dhcp;
++        }
++        if (r < 0) {
++            nlog("%s: cannot evaluate %s", ifname, e[i].path);
++            return -1;
++        }
++    }
++    nlog("%s: no .network file applies", ifname);
++    return -1;
++}
++
++static struct net_sys_cache *cache_slot(struct net_sys *s, const char *name)
++{
++    size_t i, n = sizeof(s->cache) / sizeof(s->cache[0]);
++
++    for (i = 0; i < n; i++)
++        if (s->cache[i].stamp && !strcmp(s->cache[i].name, name))
++            return &s->cache[i];
++    for (i = 0; i < n; i++)
++        if (!s->cache[i].stamp) {
++            snprintf(s->cache[i].name, NET_NAME_LEN, "%s", name);
++            return &s->cache[i];
++        }
++    /*
++     * More names than slots: recycle one.  It must come back EMPTY.  Handing
++     * out the old entry would answer for the wrong interface.
++     */
++    memset(&s->cache[0], 0, sizeof(s->cache[0]));
++    snprintf(s->cache[0].name, NET_NAME_LEN, "%.*s", NET_NAME_LEN - 1, name);
++    return &s->cache[0];
++}
++
++static int sys_dhcp(void *ctx, const char *name)
++{
++    struct net_sys *s = ctx;
++    struct net_sys_cache *c = cache_slot(s, name);
++    int64_t now = mono_ms();
++    bool down = false;
++    int mode;
++
++    if (c->stamp) {
++        int64_t age = now - c->stamp;
++
++        if (age < (c->mode >= 0 ? NET_MODE_REFRESH_MS : NET_MODE_RETRY_MS))
++            return c->mode;
++    }
++    if (!s->bus || now < s->bus_skip_until) {
++        /* no D-Bus answer to be had right now: the config files still can */
++        mode = net_sys_networkd_dhcp_v4(name, NULL);
++        snprintf(c->name, NET_NAME_LEN, "%s", name);
++        c->mode = mode;                 /* also remember "unknown": no retry storm */
++        c->stamp = now;
++        return mode;
++    }
++
++    mode = query_dhcp_v4(s->bus, name, &down);
++    if (down)
++        s->bus_skip_until = now + NET_MODE_RETRY_MS;
++    if (mode < 0)                       /* networkd does not know it */
++        mode = net_sys_networkd_dhcp_v4(name, NULL);
++    nlog("%s: Static/DHCP = %s", name,
++         mode > 0 ? "DHCP" : mode == 0 ? "Static" : "unknown");
++    snprintf(c->name, NET_NAME_LEN, "%s", name);
++    c->mode = mode;
++    c->stamp = now;
++    return mode;
++}
++
++/* is 'name' a shared NIC, i.e. an interface which gets its link through NC-SI? */
++static bool is_shared_nic(struct net_sys *s, const char *name)
++{
++    struct net_sys_track *t = track_slot(s, name);
++    char path[256];
++
++    if (s->shared_name[0])
++        return !strcmp(s->shared_name, name);
++    if (t->is_ncsi < 0) {
++        /* the ftgmac100 driver enables NC-SI when the device tree says so */
++        snprintf(path, sizeof(path), "%s/%.*s/device/of_node/use-ncsi",
++                 net_sys_sysfs_root, NET_NAME_LEN - 1, name);
++        t->is_ncsi = access(path, F_OK) == 0;
++        if (!t->is_ncsi) {
++            snprintf(path, sizeof(path), "%s/%.*s/device/of_node/use-nc-si",
++                     net_sys_sysfs_root, NET_NAME_LEN - 1, name);
++            t->is_ncsi = access(path, F_OK) == 0;
++        }
++        nlog("%s: %s a NC-SI interface (device tree)", name, t->is_ncsi ? "is" : "is not");
++    }
++    return t->is_ncsi == 1;
++}
++
++static int sys_ncsi(void *ctx, const char *name, struct ncsi_state *st)
++{
++    struct net_sys *s = ctx;
++    struct net_sys_track *t;
++    unsigned int ifindex;
++    int rc, key;
++
++    if (!is_shared_nic(s, name))
++        return NET_NCSI_NOT_SHARED;
++    t = track_slot(s, name);
++    ifindex = if_nametoindex(name);
++    rc = ifindex ? ncsi_query(ifindex, st) : -ENODEV;
++    st->up_for_ms = t->up_since ? mono_ms() - t->up_since : 0;
++    st->wait_ms = s->shared_wait_ms;
++
++    /* log only when something changed */
++    key = rc < 0 ? -1000 - rc :
++          (st->npackages * 10000 + st->nchannels * 100 + st->any_link * 2 + st->any_active);
++    if (key != t->last_state) {
++        t->last_state = key;
++        if (rc < 0)
++            nlog("%s: NC-SI query failed: %s", name, strerror(-rc));
++        else
++            nlog("%s: NC-SI packages=%d channels=%d link=%s active=%s (interface up for %lld ms)",
++                 name, st->npackages, st->nchannels, st->any_link ? "up" : "down",
++                 st->any_active ? "yes" : "no", (long long)st->up_for_ms);
++    }
++    return rc < 0 ? NET_NCSI_UNAVAILABLE : NET_NCSI_OK;
++}
++
++void net_sys_set_shared(struct net_sys *s, const char *name)
++{
++    snprintf(s->shared_name, sizeof(s->shared_name), "%.*s", NET_NAME_LEN - 1,
++             name ? name : "");
++}
++
++void net_sys_set_shared_wait(struct net_sys *s, int seconds)
++{
++    s->shared_wait_ms = seconds > 0 ? (int64_t)seconds * 1000 : 0;
++}
++
++void net_sys_init(struct net_sys *s, struct net_ops *ops)
++{
++    memset(s, 0, sizeof(*s));
++    s->fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    ops->list = sys_list;
++    ops->read = sys_read;
++    ops->dhcp_v4 = sys_dhcp;
++    ops->ncsi = sys_ncsi;
++    ops->ctx = s;
++    s->shared_wait_ms = (int64_t)NET_SHARED_WAIT_DEFAULT_S * 1000;
++}
++
++void net_sys_set_bus(struct net_sys *s, DBusConnection *bus)
++{
++    s->bus = bus;
++    net_sys_invalidate(s);
++}
++
++void net_sys_invalidate(struct net_sys *s)
++{
++    memset(s->cache, 0, sizeof(s->cache));
++    s->bus_skip_until = 0;
++}
++
++void net_sys_close(struct net_sys *s)
++{
++    if (s->fd >= 0)
++        close(s->fd);
++    s->fd = -1;
++}
+diff --git a/netinfo_sys.h b/netinfo_sys.h
+new file mode 100644
+index 0000000..845b8b1
+--- /dev/null
++++ b/netinfo_sys.h
+@@ -0,0 +1,63 @@
++/*
++ * netinfo_sys - the real system backend for netinfo.[ch]:
++ *   interface list : /sys/class/net
++ *   state/IP/MAC   : ioctl() on a datagram socket
++ *   Static / DHCP  : phosphor-networkd over D-Bus (cached, short timeout)
++ */
++#ifndef NETINFO_SYS_H
++#define NETINFO_SYS_H
++
++#include <dbus/dbus.h>
++#include "netinfo.h"
++
++#define NET_DBUS_TIMEOUT_MS   250       /* never block the screen for long */
++#define NET_MODE_REFRESH_MS   30000     /* re-read a known setting this often */
++#define NET_MODE_RETRY_MS     5000      /* ... and retry a failed lookup this often */
++
++struct net_sys_cache {
++    char name[NET_NAME_LEN];
++    int mode;                           /* 1 = DHCP, 0 = static, -1 = unknown */
++    int64_t stamp;                      /* when 'mode' was determined (0 = never) */
++};
++
++#define NET_SHARED_WAIT_DEFAULT_S  60   /* "no NIC found yet" is still probing for this long */
++
++struct net_sys_track {                  /* per interface bookkeeping */
++    char name[NET_NAME_LEN];
++    int64_t up_since;                   /* when the interface was first seen up (0 = down) */
++    int is_ncsi;                        /* -1 not checked yet, 0 no, 1 yes (sysfs) */
++    int last_state;                     /* for change-only debug logging */
++};
++
++struct net_sys {
++    int fd;                             /* datagram socket for ioctl() */
++    char shared_name[NET_NAME_LEN];     /* --shared-nic, "" = detect automatically */
++    int64_t shared_wait_ms;             /* --shared-nic-wait */
++    struct net_sys_track track[NET_MAX_ROWS + 2];
++    DBusConnection *bus;                /* NULL until connected */
++    struct net_sys_cache cache[NET_MAX_ROWS + 2];
++    int64_t bus_skip_until;             /* service is down: do not ask before */
++};
++
++extern int net_sys_debug;               /* log every lookup to stderr */
++/* where the interface list / NC-SI detection are read from (tests override it) */
++extern const char *net_sys_sysfs_root;  /* default "/sys/class/net" */
++/* directories searched for *.network files; NULL = the systemd defaults */
++extern const char *const *net_sys_netd_dirs;
++
++/*
++ * Fallback for the Static/DHCP lookup: ask the systemd-networkd configuration
++ * (*.network files, same file selection rules as systemd-networkd itself).
++ * 1 = IPv4 DHCP, 0 = no IPv4 DHCP, -1 = cannot tell.  dirs: NULL = default.
++ */
++int net_sys_networkd_dhcp_v4(const char *ifname, const char *const *dirs);
++
++void net_sys_init(struct net_sys *s, struct net_ops *ops);
++void net_sys_set_bus(struct net_sys *s, DBusConnection *bus);
++/* name of the shared NIC interface (NULL or "" = detect: "use-ncsi" in the device tree) */
++void net_sys_set_shared(struct net_sys *s, const char *name);
++void net_sys_set_shared_wait(struct net_sys *s, int seconds);
++void net_sys_invalidate(struct net_sys *s);     /* force a fresh Static/DHCP lookup */
++void net_sys_close(struct net_sys *s);
++
++#endif
+diff --git a/postcode/postcode-amd.json b/postcode/postcode-amd.json
+new file mode 100644
+index 0000000..6147a1a
+--- /dev/null
++++ b/postcode/postcode-amd.json
+@@ -0,0 +1,174 @@
++{
++  "schema": "early_vga/postcode-map/1",
++  "platform": "amd",
++  "bios_family": "AMI Aptio checkpoints + AMD AGESA / PSP bootloader codes (EPYC)",
++  "description": "STARTER set. Only entries found in public vendor documentation are listed, and none has been compared with a real BIOS. AMD platforms emit 8-bit AMI checkpoints, 8-bit PSP bootloader codes and 16-bit AGESA codes through the same port; verify every entry against the BIOS release actually used on your platform.",
++  "notes": [
++    "Lookup order: exact entry in 'codes' first, then the first matching entry in 'ranges', otherwise no message is shown.",
++    "Keys are hexadecimal strings; matching is numeric, so 0xA0, 0x00A0 and 0xa0 are the same code.",
++    "Some 8-bit values are used by BOTH the AMI BIOS and the PSP bootloader with different meanings (for example 0xD0, 0xEA). Those entries list both meanings separated by ' / '.",
++    "16-bit AGESA codes (0xE0xx, 0xA1xx ...) are only reported if the BIOS/BMC path delivers more than one byte of the code.",
++    "Keep each message short (about 40 characters or less); longer text is truncated on screen."
++  ],
++  "sources": [
++    "Cisco UCS C885A M8 (AMD EPYC) POST codes, AGESA/ABL tables: https://www.cisco.com/c/en/us/td/docs/unified_computing/ucs/c/hw/c885A/install/b_c885a-m8-server-hig/m-post-codes.html",
++    "ASUS RS521A-E12 user guide, PSP bootloader and AMI progress codes: https://dlcdnets.asus.com/pub/ASUS/server/RS521A-E12-RS12U/Manual/E25960_RS521A-E12-RS12U_UM_V3_WEB.pdf",
++    "Gigabyte MZ72-HB0 user manual, AGESA module prefixes (0xA1XX, 0xA5XX, 0xA9XX/0xAAXX, 0xACXX): https://download.gigabyte.com/FileList/Manual/server_manual_MZ72-HB0_e_v10.pdf",
++    "Oracle server service manual, AMI standard checkpoints: https://docs.oracle.com/cd/E20881_01/html/E20885/gkzpz.html"
++  ],
++  "codes": {
++    "0x0E": "Microcode not found",
++    "0x0F": "Microcode not loaded",
++    "0x10": "PEI core started",
++    "0x32": "CPU post-memory initialization",
++    "0x33": "CPU cache initialization",
++    "0x34": "Application processor (AP) init",
++    "0x35": "BSP selection",
++    "0x36": "CPU initialization",
++    "0x37": "Pre-memory NB initialization",
++    "0x3B": "Pre-memory SB initialization",
++    "0x4F": "DXE IPL started",
++    "0x60": "DXE core started",
++    "0x61": "NVRAM initialization",
++    "0x62": "SB runtime initialization",
++    "0x63": "CPU DXE initialization",
++    "0x68": "PCI host bridge initialization",
++    "0x69": "NB DXE initialization",
++    "0x6A": "NB DXE SMM initialization",
++    "0x70": "SB DXE initialization",
++    "0x71": "SB DXE SMM initialization",
++    "0x72": "SB devices initialization",
++    "0x78": "ACPI module initialization",
++    "0x90": "BDS phase started",
++    "0x91": "Connecting drivers",
++    "0x92": "PCI bus initialization",
++    "0x93": "PCI hot plug controller init",
++    "0x94": "PCI bus enumeration",
++    "0xA0": "PSP bootloader started",
++    "0xAF": "PSP loaded AGESA0 from SPI",
++    "0xB0": "AGESA phase completed",
++    "0xB1": "Post-DRAM-training tests passed",
++    "0xB2": "SMU firmware loaded",
++    "0xB3": "System reset",
++    "0xBB": "BIOS load complete",
++    "0xD0": "CPU PM struct init / CPU init error",
++    "0xE1": "S3 boot script execution",
++    "0xE3": "OS S3 wake vector call",
++    "0xE7": "DF init done",
++    "0xE8": "UMC init done",
++    "0xE9": "S3 resume PPI not found",
++    "0xEA": "S3 script error / PSP asserted LX6 reset",
++    "0xE001": "Memory structure initialization",
++    "0xE002": "SPD data processing",
++    "0xE003": "Memory configuration phase 1",
++    "0xE004": "DRAM initialization",
++    "0xE005": "Memory SPD checking",
++    "0xE006": "Memory mode checking",
++    "0xE007": "Speed and TCL configuration",
++    "0xE008": "Memory SPD timing",
++    "0xE009": "DRAM mapping",
++    "0xE00A": "Platform specific memory config",
++    "0xE00B": "Memory PHY compensation",
++    "0xE00C": "Starting DCTs",
++    "0xE00D": "Before DRAM init",
++    "0xE00E": "Memory PHY fence training",
++    "0xE00F": "Memory synchronized CTS",
++    "0xE010": "System memory mapping",
++    "0xE011": "Memory MTRR configuration",
++    "0xE012": "DRAM training",
++    "0xE013": "Before any memory training",
++    "0xE0B3": "ABL1: DF pre-training",
++    "0xE0B6": "ABL1: global memory error",
++    "0xE0BA": "ABL2: after training",
++    "0xE0C6": "ABL3: global memory error",
++    "0xE0C8": "ABL4: memory test (cold boot)",
++    "0xE0CA": "ABL4: finalize memory (cold boot)",
++    "0xE0CC": "ABL4: GMI/PCIe training (cold boot)",
++    "0xE0D1": "ABL2: memory initialization",
++    "0xE0D2": "ABL3: memory initialization",
++    "0xE0D4": "ABL1: enter memory flow",
++    "0xE0D5": "Memory clock synchronization"
++  },
++  "ranges": [
++    {
++      "from": "0x01",
++      "to": "0x0B",
++      "text": "SEC phase"
++    },
++    {
++      "from": "0x0C",
++      "to": "0x0F",
++      "text": "SEC error"
++    },
++    {
++      "from": "0x10",
++      "to": "0x2F",
++      "text": "PEI phase (up to memory detect)"
++    },
++    {
++      "from": "0x30",
++      "to": "0x4F",
++      "text": "PEI phase (after memory detect)"
++    },
++    {
++      "from": "0x50",
++      "to": "0x5F",
++      "text": "PEI error"
++    },
++    {
++      "from": "0x60",
++      "to": "0x8F",
++      "text": "DXE phase"
++    },
++    {
++      "from": "0x90",
++      "to": "0xCF",
++      "text": "BDS phase"
++    },
++    {
++      "from": "0xD0",
++      "to": "0xDF",
++      "text": "DXE error"
++    },
++    {
++      "from": "0xE0",
++      "to": "0xE8",
++      "text": "S3 resume (PEI)"
++    },
++    {
++      "from": "0xE9",
++      "to": "0xEF",
++      "text": "S3 resume error (PEI)"
++    },
++    {
++      "from": "0xF0",
++      "to": "0xF8",
++      "text": "Recovery (PEI)"
++    },
++    {
++      "from": "0xF9",
++      "to": "0xFF",
++      "text": "Recovery error (PEI)"
++    },
++    {
++      "from": "0xA100",
++      "to": "0xA1FF",
++      "text": "AGESA memory (A1xx)"
++    },
++    {
++      "from": "0xA500",
++      "to": "0xA5FF",
++      "text": "AGESA PSP module (A5xx)"
++    },
++    {
++      "from": "0xA900",
++      "to": "0xAAFF",
++      "text": "AGESA NBIO module (A9xx/AAxx)"
++    },
++    {
++      "from": "0xAC00",
++      "to": "0xACFF",
++      "text": "AGESA CCX module (ACxx)"
++    }
++  ]
++}
+diff --git a/postcode/postcode-intel.json b/postcode/postcode-intel.json
+new file mode 100644
+index 0000000..50806eb
+--- /dev/null
++++ b/postcode/postcode-intel.json
+@@ -0,0 +1,102 @@
++{
++  "schema": "early_vga/postcode-map/1",
++  "platform": "intel",
++  "bios_family": "AMI Aptio generic checkpoints + Intel MRC annotations",
++  "description": "STARTER set. Only entries found in public vendor documentation are listed, and none has been compared with a real BIOS. Port-80 codes are defined by the BIOS vendor/build, NOT by the CPU vendor: verify every entry against the BIOS release actually used on your platform before relying on it.",
++  "notes": [
++    "Lookup order: exact entry in 'codes' first, then the first matching entry in 'ranges', otherwise no message is shown.",
++    "Keys are hexadecimal strings; matching is numeric, so 0xA0, 0x00A0 and 0xa0 are the same code.",
++    "Older Intel server boards (S5000/S5520/SR1530 era) and Intel desktop boards use DIFFERENT tables (for example 0xE0 = 'started dispatching PEIMs' there, but 'S3 resume' here). Do not use this file on those.",
++    "Keep each message short (about 40 characters or less); longer text is truncated on screen."
++  ],
++  "sources": [
++    "Oracle server service manual, 'POST Code Checkpoint Reference' (AMI Aptio standard checkpoints): https://docs.oracle.com/cd/E20881_01/html/E20885/gkzpz.html",
++    "Oracle server service manual, AMI checkpoint tables incl. Intel MRC annotations (0xB8, 0xB9, 0xBF): https://docs.oracle.com/cd/E56388_01/html/E56396/gnwjq.html"
++  ],
++  "codes": {
++    "0x00": "Power on, reset type detection",
++    "0x0E": "Microcode not found",
++    "0x0F": "Microcode not loaded",
++    "0x10": "PEI core started",
++    "0x4F": "DXE IPL started",
++    "0x50": "CPU microcode missing / update failed",
++    "0x5A": "Internal CPU error",
++    "0x5B": "Reset PPI not available",
++    "0x60": "DXE core started",
++    "0x61": "NVRAM initialization",
++    "0x62": "South Bridge runtime services install",
++    "0x63": "CPU DXE initialization",
++    "0x90": "BDS phase started",
++    "0x91": "Connecting drivers",
++    "0x92": "PCI bus initialization",
++    "0x93": "PCI hot plug controller init",
++    "0x94": "PCI bus enumeration",
++    "0xB8": "Memory: init throttling",
++    "0xB9": "Memory BIST",
++    "0xBF": "Memory reference code done",
++    "0xD0": "CPU initialization error",
++    "0xD1": "North Bridge initialization error"
++  },
++  "ranges": [
++    {
++      "from": "0x01",
++      "to": "0x0B",
++      "text": "SEC phase"
++    },
++    {
++      "from": "0x0C",
++      "to": "0x0F",
++      "text": "SEC error"
++    },
++    {
++      "from": "0x10",
++      "to": "0x2F",
++      "text": "PEI phase (up to memory detect)"
++    },
++    {
++      "from": "0x30",
++      "to": "0x4F",
++      "text": "PEI phase (after memory detect)"
++    },
++    {
++      "from": "0x50",
++      "to": "0x5F",
++      "text": "PEI error"
++    },
++    {
++      "from": "0x60",
++      "to": "0x8F",
++      "text": "DXE phase"
++    },
++    {
++      "from": "0x90",
++      "to": "0xCF",
++      "text": "BDS phase"
++    },
++    {
++      "from": "0xD0",
++      "to": "0xDF",
++      "text": "DXE error"
++    },
++    {
++      "from": "0xE0",
++      "to": "0xE8",
++      "text": "S3 resume (PEI)"
++    },
++    {
++      "from": "0xE9",
++      "to": "0xEF",
++      "text": "S3 resume error (PEI)"
++    },
++    {
++      "from": "0xF0",
++      "to": "0xF8",
++      "text": "Recovery (PEI)"
++    },
++    {
++      "from": "0xF9",
++      "to": "0xFF",
++      "text": "Recovery error (PEI)"
++    }
++  ]
++}
+diff --git a/postcode/postcode-none.json b/postcode/postcode-none.json
+new file mode 100644
+index 0000000..a131899
+--- /dev/null
++++ b/postcode/postcode-none.json
+@@ -0,0 +1,6 @@
++{
++  "schema": "early_vga/postcode-map/1",
++  "platform": "none",
++  "description": "A valid map without any entry: POST codes are shown as numbers only. Point the postcode-map link at this file on platforms which have no POST codes to decode.",
++  "codes": {}
++}
+diff --git a/postcode_map.c b/postcode_map.c
+new file mode 100644
+index 0000000..22665d6
+--- /dev/null
++++ b/postcode_map.c
+@@ -0,0 +1,485 @@
++#include <ctype.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <json-c/json.h>
++
++#include "postcode_map.h"
++
++struct pc_entry { uint64_t code; char text[POSTCODE_TEXT_MAX]; };
++struct pc_range { uint64_t from, to; char text[POSTCODE_TEXT_MAX]; };
++
++struct postcode_map {
++    struct pc_entry *e;  size_t ne;
++    struct pc_range *r;  size_t nr;
++};
++
++static void set_err(char *err, size_t errlen, const char *fmt, ...)
++    __attribute__((format(printf, 3, 4)));
++static void set_err(char *err, size_t errlen, const char *fmt, ...)
++{
++    va_list ap;
++
++    if (!err || !errlen)
++        return;
++    va_start(ap, fmt);
++    vsnprintf(err, errlen, fmt, ap);
++    va_end(ap);
++}
++
++/* "0x10", "0X0010", "10" (all hexadecimal) */
++static bool parse_code(const char *s, uint64_t *out)
++{
++    char *end;
++    unsigned long long v;
++
++    while (isspace((unsigned char)*s))
++        s++;
++    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
++        s += 2;
++    if (!isxdigit((unsigned char)*s))
++        return false;
++    errno = 0;
++    v = strtoull(s, &end, 16);
++    while (isspace((unsigned char)*end))
++        end++;
++    if (errno != 0 || *end != '\0')
++        return false;
++    *out = v;
++    return true;
++}
++
++/* the screen font is only guaranteed for printable ASCII */
++static void copy_text(char *dst, const char *src)
++{
++    size_t i;
++
++    for (i = 0; i < POSTCODE_TEXT_MAX - 1 && src[i]; i++)
++        dst[i] = (src[i] >= 0x20 && src[i] < 0x7f) ? src[i] : '?';
++    dst[i] = '\0';
++}
++
++static int cmp_entry(const void *a, const void *b)
++{
++    const struct pc_entry *x = a, *y = b;
++
++    return (x->code > y->code) - (x->code < y->code);
++}
++
++/* ---------------- building the map from a parsed document ---------------- */
++
++static struct postcode_map *build_map(struct json_object *root, const char *name,
++                                      char *err, size_t errlen)
++{
++    struct json_object *schema, *codes, *ranges, *o;
++    struct postcode_map *m = NULL;
++    size_t n, i, w;
++
++    if (!json_object_is_type(root, json_type_object)) {
++        set_err(err, errlen, "%s: top level is not an object", name);
++        return NULL;
++    }
++    if (!json_object_object_get_ex(root, "schema", &schema) ||
++        !json_object_is_type(schema, json_type_string) ||
++        strcmp(json_object_get_string(schema), POSTCODE_SCHEMA) != 0) {
++        set_err(err, errlen, "%s: missing or unsupported \"schema\" (want \"%s\")",
++                name, POSTCODE_SCHEMA);
++        return NULL;
++    }
++
++    m = calloc(1, sizeof(*m));
++    if (!m) {
++        set_err(err, errlen, "out of memory");
++        return NULL;
++    }
++
++    if (json_object_object_get_ex(root, "codes", &codes)) {
++        if (!json_object_is_type(codes, json_type_object)) {
++            set_err(err, errlen, "%s: \"codes\" is not an object", name);
++            goto fail;
++        }
++        n = (size_t)json_object_object_length(codes);
++        m->e = calloc(n ? n : 1, sizeof(*m->e));
++        if (!m->e)
++            goto fail;
++        json_object_object_foreach(codes, key, val) {
++            uint64_t c;
++
++            if (!parse_code(key, &c)) {
++                set_err(err, errlen, "%s: bad code \"%.40s\"", name, key);
++                goto fail;
++            }
++            if (!json_object_is_type(val, json_type_string)) {
++                set_err(err, errlen, "%s: text of \"%.40s\" is not a string", name, key);
++                goto fail;
++            }
++            m->e[m->ne].code = c;
++            copy_text(m->e[m->ne].text, json_object_get_string(val));
++            m->ne++;
++        }
++        qsort(m->e, m->ne, sizeof(*m->e), cmp_entry);
++        /* 0xA0 and 0x00A0 are the same code: keep the first one */
++        for (i = 0, w = 0; i < m->ne; i++)
++            if (w == 0 || m->e[w - 1].code != m->e[i].code)
++                m->e[w++] = m->e[i];
++        m->ne = w;
++    }
++
++    if (json_object_object_get_ex(root, "ranges", &ranges)) {
++        if (!json_object_is_type(ranges, json_type_array)) {
++            set_err(err, errlen, "%s: \"ranges\" is not an array", name);
++            goto fail;
++        }
++        n = json_object_array_length(ranges);
++        m->r = calloc(n ? n : 1, sizeof(*m->r));
++        if (!m->r)
++            goto fail;
++        for (i = 0; i < n; i++) {
++            struct json_object *f, *t, *x;
++            struct pc_range *r = &m->r[m->nr];
++
++            o = json_object_array_get_idx(ranges, i);
++            if (!json_object_is_type(o, json_type_object) ||
++                !json_object_object_get_ex(o, "from", &f) ||
++                !json_object_object_get_ex(o, "to", &t) ||
++                !json_object_object_get_ex(o, "text", &x) ||
++                !json_object_is_type(f, json_type_string) ||
++                !json_object_is_type(t, json_type_string) ||
++                !json_object_is_type(x, json_type_string) ||
++                !parse_code(json_object_get_string(f), &r->from) ||
++                !parse_code(json_object_get_string(t), &r->to) ||
++                r->from > r->to) {
++                set_err(err, errlen, "%s: bad entry #%zu in \"ranges\"", name, i);
++                goto fail;
++            }
++            copy_text(r->text, json_object_get_string(x));
++            m->nr++;
++        }
++    }
++    /* a valid map without any entry is allowed: it decodes nothing */
++    return m;
++
++fail:
++    postcode_map_free(m);
++    return NULL;
++}
++
++struct postcode_map *postcode_map_parse(const char *buf, size_t len, const char *name,
++                                        char *err, size_t errlen)
++{
++    struct json_tokener *tok;
++    struct json_object *root;
++    struct postcode_map *m;
++    enum json_tokener_error jerr;
++    size_t i, off;
++
++    /* an editor may have put a UTF-8 byte order mark in front */
++    if (len >= 3 && !memcmp(buf, "\xEF\xBB\xBF", 3)) {
++        buf += 3;
++        len -= 3;
++    }
++    for (i = 0; i < len && isspace((unsigned char)buf[i]); i++)
++        ;
++    if (i == len) {
++        set_err(err, errlen, "%s: the file is empty", name);
++        return NULL;
++    }
++    if (len > POSTCODE_FILE_MAX) {
++        set_err(err, errlen, "%s: too large", name);
++        return NULL;
++    }
++
++    tok = json_tokener_new_ex(POSTCODE_JSON_DEPTH);
++    if (!tok) {
++        set_err(err, errlen, "out of memory");
++        return NULL;
++    }
++    root = json_tokener_parse_ex(tok, buf, (int)len);
++    jerr = json_tokener_get_error(tok);
++    off = (size_t)tok->char_offset;
++    if (!root || jerr != json_tokener_success) {
++        set_err(err, errlen, "%s: not valid JSON: %s (byte %zu)", name,
++                json_tokener_error_desc(jerr == json_tokener_success ? json_tokener_continue : jerr),
++                off);
++        if (root)
++            json_object_put(root);
++        json_tokener_free(tok);
++        return NULL;
++    }
++    json_tokener_free(tok);
++    for (i = off; i < len; i++)
++        if (!isspace((unsigned char)buf[i])) {
++            set_err(err, errlen, "%s: unexpected data after the JSON document (byte %zu)", name, i);
++            json_object_put(root);
++            return NULL;
++        }
++
++    m = build_map(root, name, err, errlen);
++    json_object_put(root);
++    return m;
++}
++
++/* ---------------- reading the file, without ever blocking ---------------- */
++
++struct ident {                      /* identifies a state of a file */
++    dev_t dev;
++    ino_t ino;
++    off_t size;
++    struct timespec mtime;
++};
++
++static void ident_of(struct ident *id, const struct stat *st)
++{
++    id->dev = st->st_dev;
++    id->ino = st->st_ino;
++    id->size = st->st_size;
++    id->mtime = st->st_mtim;
++}
++
++static bool ident_eq(const struct ident *a, const struct ident *b)
++{
++    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
++           a->mtime.tv_sec == b->mtime.tv_sec && a->mtime.tv_nsec == b->mtime.tv_nsec;
++}
++
++#define READ_OK         0
++#define READ_BAD      (-1)      /* this file cannot be used */
++#define READ_CHANGING (-2)      /* it changed while we read it: look again later */
++
++/*
++ * Only a regular file of a sane size is ever read.  O_NONBLOCK keeps open()
++ * from waiting on a FIFO; the type is checked on the opened descriptor (not on
++ * the name), so a file swapped in between cannot fool us.
++ */
++static int read_regular_file(const char *path, char **out, size_t *outlen,
++                             struct ident *id, char *err, size_t errlen)
++{
++    struct stat st, st2;
++    char *buf;
++    size_t total = 0, cap;
++    int fd;
++
++    *out = NULL;
++    fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
++    if (fd < 0) {
++        set_err(err, errlen, "%s: %s", path, strerror(errno));
++        return READ_BAD;
++    }
++    if (fstat(fd, &st) < 0) {
++        set_err(err, errlen, "%s: %s", path, strerror(errno));
++        close(fd);
++        return READ_BAD;
++    }
++    ident_of(id, &st);
++    if (!S_ISREG(st.st_mode)) {
++        set_err(err, errlen, "%s: not a regular file (%s)", path,
++                S_ISDIR(st.st_mode) ? "directory" : S_ISFIFO(st.st_mode) ? "FIFO" :
++                S_ISCHR(st.st_mode) ? "character device" : S_ISBLK(st.st_mode) ? "block device" :
++                "special file");
++        close(fd);
++        return READ_BAD;
++    }
++    if (st.st_size > POSTCODE_FILE_MAX) {
++        set_err(err, errlen, "%s: too large (%lld bytes, the limit is %d)", path,
++                (long long)st.st_size, POSTCODE_FILE_MAX);
++        close(fd);
++        return READ_BAD;
++    }
++
++    cap = (size_t)st.st_size + 1;
++    buf = malloc(cap + 1);
++    if (!buf) {
++        set_err(err, errlen, "out of memory");
++        close(fd);
++        return READ_BAD;
++    }
++    for (;;) {
++        ssize_t n = read(fd, buf + total, cap - total);
++
++        if (n < 0 && errno == EINTR)
++            continue;
++        if (n < 0) {
++            set_err(err, errlen, "%s: %s", path, strerror(errno));
++            free(buf);
++            close(fd);
++            return READ_BAD;
++        }
++        if (n == 0)
++            break;
++        total += (size_t)n;
++        if (total >= cap) {             /* it grew while being read */
++            free(buf);
++            close(fd);
++            return READ_CHANGING;
++        }
++    }
++    if (fstat(fd, &st2) == 0 &&
++        (st2.st_size != st.st_size || st2.st_mtim.tv_sec != st.st_mtim.tv_sec ||
++         st2.st_mtim.tv_nsec != st.st_mtim.tv_nsec)) {
++        free(buf);
++        close(fd);
++        return READ_CHANGING;
++    }
++    close(fd);
++    buf[total] = '\0';
++    *out = buf;
++    *outlen = total;
++    return READ_OK;
++}
++
++struct postcode_map *postcode_map_load(const char *path, char *err, size_t errlen)
++{
++    struct postcode_map *m;
++    struct ident id;
++    char *buf;
++    size_t len;
++    int rc = read_regular_file(path, &buf, &len, &id, err, errlen);
++
++    if (rc == READ_CHANGING)
++        set_err(err, errlen, "%s: the file changed while it was being read", path);
++    if (rc != READ_OK)
++        return NULL;
++    m = postcode_map_parse(buf, len, path, err, errlen);
++    free(buf);
++    return m;
++}
++
++/* ---------------- lookup ---------------- */
++
++const char *postcode_map_lookup(const struct postcode_map *m, uint64_t code)
++{
++    struct pc_entry key = { .code = code }, *hit;
++    size_t i;
++
++    if (!m)
++        return NULL;
++    if (m->ne) {
++        hit = bsearch(&key, m->e, m->ne, sizeof(*m->e), cmp_entry);
++        if (hit)
++            return hit->text;
++    }
++    for (i = 0; i < m->nr; i++)
++        if (code >= m->r[i].from && code <= m->r[i].to)
++            return m->r[i].text;
++    return NULL;
++}
++
++void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *ranges)
++{
++    if (codes)
++        *codes = m ? m->ne : 0;
++    if (ranges)
++        *ranges = m ? m->nr : 0;
++}
++
++void postcode_map_free(struct postcode_map *m)
++{
++    if (!m)
++        return;
++    free(m->e);
++    free(m->r);
++    free(m);
++}
++
++/* ---------------- a map bound to a path ---------------- */
++
++struct postcode_src {
++    char *path;
++    struct postcode_map *map;       /* the map in use, may be NULL */
++    struct ident tried;             /* state of the file at the last attempt */
++    bool have_tried;
++    bool unreachable;               /* the path itself is unusable (reported already) */
++};
++
++struct postcode_src *postcode_src_new(const char *path)
++{
++    struct postcode_src *s;
++
++    if (!path || !path[0])
++        return NULL;
++    s = calloc(1, sizeof(*s));
++    if (!s)
++        return NULL;
++    s->path = strdup(path);
++    if (!s->path) {
++        free(s);
++        return NULL;
++    }
++    return s;
++}
++
++int postcode_src_refresh(struct postcode_src *s, char *msg, size_t msglen)
++{
++    const char *tail;
++    struct postcode_map *m;
++    struct ident id;
++    struct stat st;
++    char err[256], *buf, *real;
++    size_t len, nc, nr;
++    int rc;
++
++    if (!s)
++        return PCSRC_UNCHANGED;
++    tail = s->map ? "; the map in use stays" : "; POST code messages are not shown";
++
++    if (stat(s->path, &st) != 0) {              /* missing, dangling link, loop, no access ... */
++        int e = errno;
++
++        s->have_tried = false;
++        if (s->unreachable)
++            return PCSRC_UNCHANGED;             /* said so already */
++        s->unreachable = true;
++        set_err(msg, msglen, "%s: %s%s", s->path, strerror(e), tail);
++        return PCSRC_FAILED;
++    }
++    s->unreachable = false;
++    ident_of(&id, &st);
++    if (s->have_tried && ident_eq(&id, &s->tried))
++        return PCSRC_UNCHANGED;                 /* same file as last time, good or bad */
++
++    rc = read_regular_file(s->path, &buf, &len, &id, err, sizeof(err));
++    if (rc == READ_CHANGING)
++        return PCSRC_UNCHANGED;                 /* being written right now: next time */
++    s->tried = id;
++    s->have_tried = true;
++    if (rc != READ_OK) {
++        set_err(msg, msglen, "%s%s", err, tail);
++        return PCSRC_FAILED;
++    }
++    m = postcode_map_parse(buf, len, s->path, err, sizeof(err));
++    free(buf);
++    if (!m) {
++        set_err(msg, msglen, "%s%s", err, tail);
++        return PCSRC_FAILED;
++    }
++
++    postcode_map_free(s->map);
++    s->map = m;
++    postcode_map_stats(m, &nc, &nr);
++    real = realpath(s->path, NULL);
++    set_err(msg, msglen, "using %s%s%s (%zu codes, %zu ranges)", s->path,
++            real && strcmp(real, s->path) ? " -> " : "",
++            real && strcmp(real, s->path) ? real : "", nc, nr);
++    free(real);
++    return PCSRC_LOADED;
++}
++
++const char *postcode_src_lookup(const struct postcode_src *s, uint64_t code)
++{
++    return s ? postcode_map_lookup(s->map, code) : NULL;
++}
++
++void postcode_src_free(struct postcode_src *s)
++{
++    if (!s)
++        return;
++    postcode_map_free(s->map);
++    free(s->path);
++    free(s);
++}
+diff --git a/postcode_map.h b/postcode_map.h
+new file mode 100644
+index 0000000..e172187
+--- /dev/null
++++ b/postcode_map.h
+@@ -0,0 +1,66 @@
++/*
++ * postcode_map - decode POST codes into short messages, using a JSON file.
++ *
++ * File format (see postcode-intel.json / postcode-amd.json):
++ *   { "schema": "early_vga/postcode-map/1",
++ *     "codes":  { "0x10": "PEI core started", ... },
++ *     "ranges": [ { "from": "0x30", "to": "0x4F", "text": "PEI phase" }, ... ] }
++ * Lookup: exact "codes" entry first, then the first matching range.
++ * A valid file without any entry is fine: it simply decodes nothing.
++ *
++ * The file is user supplied and, in practice, reached through a symbolic link
++ * which is set up at run time (depending on the CPU type of the platform), so
++ * nothing about it can be trusted: it may be missing, a dangling link, a
++ * directory, a FIFO or device, huge, unreadable or not JSON at all.  Every
++ * such case is reported as an error and never blocks or crashes the caller.
++ */
++#ifndef POSTCODE_MAP_H
++#define POSTCODE_MAP_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define POSTCODE_SCHEMA     "early_vga/postcode-map/1"
++#define POSTCODE_TEXT_MAX   64
++#define POSTCODE_FILE_MAX   (1024 * 1024)   /* larger files are not read at all */
++#define POSTCODE_JSON_DEPTH 16              /* nesting limit of the parser */
++
++struct postcode_map;
++
++/* Parse a map from memory.  'name' is only used in messages. */
++struct postcode_map *postcode_map_parse(const char *buf, size_t len, const char *name,
++                                        char *err, size_t errlen);
++
++/* Read and parse a map file (follows symbolic links).  NULL + reason on error. */
++struct postcode_map *postcode_map_load(const char *path, char *err, size_t errlen);
++
++/* Returns the message, or NULL if the code is unknown.  Valid until free. */
++const char *postcode_map_lookup(const struct postcode_map *m, uint64_t code);
++
++void postcode_map_stats(const struct postcode_map *m, size_t *codes, size_t *ranges);
++void postcode_map_free(struct postcode_map *m);
++
++/* ---------------------------------------------------------------------- */
++
++/*
++ * A map bound to a *path*.  Whatever the path points to is looked at again
++ * every time postcode_src_refresh() is called (cheap: one stat() as long as
++ * nothing changed), so a symbolic link which is created late, or changed to
++ * point to another file, takes effect without restarting the program.
++ *
++ *  - a file which cannot be used never replaces a map which is in use
++ *  - a file which was found unusable is not read again until it changes
++ *    (no repeated work, no repeated messages)
++ */
++struct postcode_src;
++
++#define PCSRC_UNCHANGED 0   /* nothing to report */
++#define PCSRC_LOADED    1   /* a (new) map is in use now; msg says which */
++#define PCSRC_FAILED    2   /* the file cannot be used; msg says why */
++
++struct postcode_src *postcode_src_new(const char *path);
++int postcode_src_refresh(struct postcode_src *s, char *msg, size_t msglen);
++const char *postcode_src_lookup(const struct postcode_src *s, uint64_t code);
++void postcode_src_free(struct postcode_src *s);
++
++#endif
+diff --git a/statusbar.c b/statusbar.c
+new file mode 100644
+index 0000000..8a06ee4
+--- /dev/null
++++ b/statusbar.c
+@@ -0,0 +1,128 @@
++#include <stdio.h>
++#include <string.h>
++
++#include "statusbar.h"
++
++/* minimum column widths: keeps the block stable while states change */
++static const int min_w[SB_COLS] = { 4, 23, 8, 17 };
++
++int sb_rows(const struct net_info *net)
++{
++    return net->nrows > 0 ? net->nrows : 1;
++}
++
++/* copy src, shortened to maxlen chars (with "..." if there is room) */
++static void put_trunc(char *dst, size_t dstsz, const char *src, int maxlen)
++{
++    int len = (int)strlen(src);
++
++    if (maxlen < 0)
++        maxlen = 0;
++    if (len <= maxlen)
++        snprintf(dst, dstsz, "%s", src);
++    else if (maxlen >= 4)
++        snprintf(dst, dstsz, "%.*s...", maxlen - 3, src);
++    else
++        snprintf(dst, dstsz, "%.*s", maxlen, src);
++}
++
++static void compose_right(struct sb_layout *L, int cols,
++                          const struct net_info *net)
++{
++    int r, c;
++
++    if (net->nrows == 0) {
++        L->ncols = 1;
++        snprintf(L->cell[0][0], SB_CELL_MAX, "%s", NET_TXT_NONE);
++        L->col_w[0] = (int)strlen(NET_TXT_NONE);
++        L->col_x[0] = 0;
++        L->right_w = L->col_w[0];
++    } else {
++        L->ncols = SB_COLS;
++        for (c = 0; c < SB_COLS; c++)
++            L->col_w[c] = min_w[c];
++        for (r = 0; r < net->nrows; r++) {
++            const struct net_row *n = &net->row[r];
++
++            snprintf(L->cell[r][0], SB_CELL_MAX, "%s", n->name);
++            snprintf(L->cell[r][1], SB_CELL_MAX, "%s", n->ip);
++            snprintf(L->cell[r][2], SB_CELL_MAX, "%s", n->mode);
++            snprintf(L->cell[r][3], SB_CELL_MAX, "%s", n->mac);
++            for (c = 0; c < SB_COLS; c++) {
++                int len = (int)strlen(L->cell[r][c]);
++
++                if (len > L->col_w[c])
++                    L->col_w[c] = len;
++            }
++        }
++        L->col_x[0] = 0;
++        for (c = 1; c < SB_COLS; c++)
++            L->col_x[c] = L->col_x[c - 1] + L->col_w[c - 1] + 2;
++        L->right_w = L->col_x[SB_COLS - 1] + L->col_w[SB_COLS - 1];
++    }
++    L->right_x = cols - L->right_w;
++    if (L->right_x < 0)
++        L->right_x = 0;
++}
++
++void sb_compose(struct sb_layout *L, int cols, const char *post_text,
++                const char *post_msg, const struct net_info *net)
++{
++    int budget, pl, mb;
++    bool have_msg = post_msg && post_msg[0];
++
++    memset(L, 0, sizeof(*L));
++    L->rows = sb_rows(net);
++    compose_right(L, cols, net);
++
++    /* the left side must never reach into the BMC area */
++    budget = cols - L->right_w - SB_GAP;
++    if (budget < 0)
++        budget = 0;
++
++    pl = (int)strlen(post_text);
++    if (L->rows == 1) {
++        /* single row: message follows the post code after 4 spaces */
++        if (pl > budget) {
++            put_trunc(L->left[0], SB_LEFT_MAX, post_text, budget);
++        } else {
++            snprintf(L->left[0], SB_LEFT_MAX, "%s", post_text);
++            mb = budget - pl - SB_MSG_INDENT;
++            if (have_msg && ((int)strlen(post_msg) <= mb || mb >= 4)) {
++                size_t used = strlen(L->left[0]);
++
++                snprintf(L->left[0] + used, SB_LEFT_MAX - used, "%*s",
++                         SB_MSG_INDENT, "");
++                used = strlen(L->left[0]);
++                put_trunc(L->left[0] + used, SB_LEFT_MAX - used, post_msg, mb);
++            }
++        }
++    } else {
++        /* several rows: post code on the first, message on the second */
++        put_trunc(L->left[0], SB_LEFT_MAX, post_text, budget);
++        if (have_msg)
++            put_trunc(L->left[1], SB_LEFT_MAX, post_msg, budget);
++    }
++}
++
++void sb_to_text(const struct sb_layout *L, int cols, char lines[][256])
++{
++    int r, c;
++
++    for (r = 0; r < L->rows; r++) {
++        char *l = lines[r];
++        int len = cols < 255 ? cols : 255;
++
++        memset(l, ' ', len);
++        l[len] = '\0';
++        memcpy(l, L->left[r], strlen(L->left[r]) < (size_t)len ?
++                              strlen(L->left[r]) : (size_t)len);
++        for (c = 0; c < L->ncols; c++) {
++            int x = L->right_x + L->col_x[c];
++            size_t n = strlen(L->cell[r][c]);
++
++            if (x + (int)n <= len)
++                memcpy(l + x, L->cell[r][c], n);
++        }
++    }
++}
+diff --git a/statusbar.h b/statusbar.h
+new file mode 100644
+index 0000000..8dbde10
+--- /dev/null
++++ b/statusbar.h
+@@ -0,0 +1,45 @@
++/*
++ * statusbar - layout of the early_vga status bar (pure logic, no drawing).
++ *
++ *   left side  (BIOS) : "Post Code: 0x...." and, optionally, its decoded
++ *                       message
++ *   right side (BMC)  : one row per network interface, columns aligned:
++ *                       name  IP  (mode)  MAC
++ */
++#ifndef STATUSBAR_H
++#define STATUSBAR_H
++
++#include "netinfo.h"
++
++#define SB_COLS        4
++#define SB_LEFT_MAX    160
++#define SB_CELL_MAX    32
++#define SB_GAP         2            /* min. chars between left and right side */
++#define SB_MSG_INDENT  4            /* spaces between Post Code and message */
++
++struct sb_layout {
++    int rows;                       /* text rows needed (1 .. NET_MAX_ROWS) */
++    char left[NET_MAX_ROWS][SB_LEFT_MAX];
++    int ncols;                      /* right-hand columns in use */
++    int col_w[SB_COLS];             /* width of each column, in chars */
++    int col_x[SB_COLS];             /* start of each column inside the block */
++    int right_w;                    /* width of the right-hand block */
++    int right_x;                    /* start of the block, from the left edge */
++    char cell[NET_MAX_ROWS][SB_COLS][SB_CELL_MAX];
++};
++
++/*
++ * cols      : how many characters fit into one row of the screen
++ * post_text : e.g. "Post Code: 0x00A0"
++ * post_msg  : decoded message, may be NULL or empty
++ */
++void sb_compose(struct sb_layout *L, int cols, const char *post_text,
++                const char *post_msg, const struct net_info *net);
++
++/* number of rows sb_compose() will produce for this network state */
++int sb_rows(const struct net_info *net);
++
++/* render the layout as plain text, one string per row (for tests/debug) */
++void sb_to_text(const struct sb_layout *L, int cols, char lines[][256]);
++
++#endif
+-- 
+2.43.0
+

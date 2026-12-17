@@ -1,0 +1,1672 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/dts-v1/;
+
+#include "aspeed-g7.dtsi"
+#include <dt-bindings/gpio/aspeed-gpio.h>
+#include <dt-bindings/i2c/i2c.h>
+#include <dt-bindings/i3c/i3c.h>
+
+#define PCIE0_EP 1	// 1: EP, 0: RC
+#define PCIE1_EP 1	// 1: EP, 0: RC
+
+/ {
+	model = "M2810Z6 R04 260908";
+	compatible = "aspeed,ast2700";
+
+	chosen {
+		stdout-path = "serial12:115200n8";
+	};
+
+	memory@400000000 {
+		device_type = "memory";
+		reg = <0x4 0x00000000 0x0 0x40000000>;
+	};
+
+	voltage_mon_reg: voltage-mon-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "ltc2497_reg";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	regulator-always-on;
+	};
+
+	iio-hwmon {
+		compatible = "iio-hwmon";
+		io-channels =
+			<&adc0 0>, <&adc0 1>, <&adc0 2>, <&adc0 3>,
+			<&adc0 4>, <&adc0 5>, <&adc0 6>, <&adc0 7>,
+			<&adc1 0>, <&adc1 1>, <&adc1 2>, <&adc1 3>,
+			<&adc1 4>, <&adc1 5>, <&adc1 6>, <&adc1 7>,
+			<&adc_u24 0>, <&adc_u24 1>, <&adc_u24 2>, <&adc_u24 3>,
+			<&adc_u24 4>, <&adc_u24 5>, <&adc_u24 6>, <&adc_u24 7>,
+			<&adc_u24 8>, <&adc_u24 9>, <&adc_u24 10>, <&adc_u24 11>,
+			<&adc_u24 12>, <&adc_u24 13>, <&adc_u24 14>, <&adc_u24 15>;
+	};
+    leds {
+        compatible = "gpio-leds";
+
+        bmc_heartbeat {
+                gpios = <&gpio1 ASPEED_GPIO(O, 4) GPIO_ACTIVE_LOW>;
+                default-state = "on";
+        };
+
+        identify {
+                gpios = <&gpio1 ASPEED_GPIO(E, 2) GPIO_ACTIVE_LOW>;
+                default-state = "on";
+        };
+        fault {
+                gpios = <&gpio1 ASPEED_GPIO(O, 5) GPIO_ACTIVE_LOW>;
+                default-state = "off";
+        };
+
+        power_on_scm {
+                gpios = <&gpio1 ASPEED_GPIO(V, 1) GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+        };
+
+        post_code_0 {
+                gpios = <&ltpi0_gpio 19 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:green:post_code_0";
+        };
+        post_code_1 {
+                gpios = <&ltpi0_gpio 21 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:green:post_code_1";
+        };
+        post_code_2 {
+                gpios = <&ltpi0_gpio 23 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:green:post_code_2";
+        };
+        post_code_3 {
+                gpios = <&ltpi0_gpio 25 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:green:post_code_3";
+        };
+        post_code_4 {
+                gpios = <&ltpi0_gpio 27 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:post_code_4";
+        };
+        post_code_5 {
+                gpios = <&ltpi0_gpio 29 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:post_code_5";
+        };
+        post_code_6 {
+                gpios = <&ltpi0_gpio 31 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:post_code_6";
+        };
+        post_code_7 {
+                gpios = <&ltpi0_gpio 33 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:post_code_7";
+        };
+        dimm_0 {
+                gpios = <&ltpi0_gpio 55 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_0";
+        };
+        dimm_1 {
+                gpios = <&ltpi0_gpio 57 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_1";
+        };
+        dimm_2 {
+                gpios = <&ltpi0_gpio 59 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_2";
+        };
+        dimm_3 {
+                gpios = <&ltpi0_gpio 61 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_3";
+        };
+        dimm_4 {
+                gpios = <&ltpi0_gpio 63 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_4";
+        };
+        dimm_5 {
+                gpios = <&ltpi0_gpio 65 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_5";
+        };
+        dimm_6 {
+                gpios = <&ltpi0_gpio 67 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_6";
+        };
+        dimm_7 {
+                gpios = <&ltpi0_gpio 69 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_7";
+        };
+        dimm_8 {
+                gpios = <&ltpi0_gpio 71 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_8";
+        };
+        dimm_9 {
+                gpios = <&ltpi0_gpio 73 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_9";
+        };
+        dimm_10 {
+                gpios = <&ltpi0_gpio 75 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_10";
+        };
+        dimm_11 {
+                gpios = <&ltpi0_gpio 77 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_11";
+        };
+        dimm_12 {
+                gpios = <&ltpi0_gpio 79 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_12";
+        };
+        dimm_13 {
+                gpios = <&ltpi0_gpio 81 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_13";
+        };
+        dimm_14 {
+                gpios = <&ltpi0_gpio 83 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_14";
+        };
+        dimm_15 {
+                gpios = <&ltpi0_gpio 85 GPIO_ACTIVE_HIGH>;
+                default-state = "off";
+                label = "bmc:amber:dimm_15";
+        };
+    };
+
+    #include "aspeed-bmc-mitac-input-event-code.dtsi"
+    gpio-keys {
+        compatible = "gpio-keys";
+
+        event-identify-button {
+            label = "IDENTIFY-BUTTON";
+            gpios = <&gpio1 ASPEED_GPIO(V, 2) GPIO_ACTIVE_LOW>;
+            linux,code = <INPUT_EVENT_CODE_IDENTIFY_BUTTON>;
+        };
+    };
+
+    #include "aspeed-bmc-mitac-2700-reserved-memory.dtsi"
+};
+
+/* ****************
+ * Platform Porting 
+ * **************** */
+#include "aspeed-bmc-mitac-2700-common.dtsi"
+#include "aspeed-bmc-mitac-2600-enable-dp.dtsi"
+
+/* TODO: ABST Layer? */
+SCI_SCM_A15: &i2c7  {};
+SCI_SCM_A17: &i2c10 {};
+SCI_SCM_A26: &i2c9  {};
+SCI_SCM_A39: &i3c5  {};
+SCI_SCM_A41: &i3c4  {};
+SCI_SCM_A43: &i2c8  {};
+SCI_SCM_A45: &i2c13 {};
+SCI_SCM_A47: &i2c6  {};
+SCI_SCM_A49: &i2c11 {};
+SCI_SCM_A51: &i3c0  {};
+SCI_SCM_A61: &i3c12 {};
+SCI_SCM_B39: &i2c14 {};
+SCI_SCM_B41: &i2c15 {};
+/* Another set of labels to represent nodes on HPM */
+SCI_HPM_A15: &SCI_SCM_A15 {};
+SCI_HPM_A17: &SCI_SCM_A17 {};
+SCI_HPM_A26: &SCI_SCM_A26 {};
+SCI_HPM_A39: &SCI_SCM_A39 {};
+SCI_HPM_A41: &SCI_SCM_A41 {};
+SCI_HPM_A43: &SCI_SCM_A43 {};
+SCI_HPM_A45: &SCI_SCM_A45 {};
+SCI_HPM_A47: &SCI_SCM_A47 {};
+SCI_HPM_A49: &SCI_SCM_A49 {};
+SCI_HPM_A51: &SCI_SCM_A51 {};
+SCI_HPM_A61: &SCI_SCM_A61 {};
+SCI_HPM_B39: &SCI_SCM_B39 {};
+SCI_HPM_B41: &SCI_SCM_B41 {};
+
+&pwm_tach {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_pwm9_default>;
+};
+
+&adc0 {
+	aspeed,int-vref-microvolt = <2500000>;
+	status = "okay";
+	aspeed,battery-sensing;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_adc0_default &pinctrl_adc1_default
+		&pinctrl_adc2_default &pinctrl_adc3_default
+		&pinctrl_adc4_default &pinctrl_adc5_default
+		&pinctrl_adc6_default &pinctrl_adc7_default>;
+};
+
+&adc1 {
+	aspeed,int-vref-microvolt = <2500000>;
+	status = "okay";
+	aspeed,battery-sensing;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_adc8_default &pinctrl_adc9_default
+		&pinctrl_adc10_default &pinctrl_adc11_default
+		&pinctrl_adc12_default &pinctrl_adc13_default
+		&pinctrl_adc14_default &pinctrl_adc15_default>;
+};
+
+&pinctrl1 {
+	pinctrl_i3c0_3_hv_voltage: i3chv-voltage {
+		pins = "U25";
+		power-source = <1800>;
+	};
+
+	pinctrl_i3c12_hv_voltage: i3chv-voltage {
+		pins = "W25";
+		power-source = <1800>;
+	};
+
+	pinctrl_i3c13_hv_voltage: i3chv-voltage {
+		pins = "Y24";
+		power-source = <1800>;
+	};
+
+	pinctrl_i3c0_driving: i3c0-driving {
+		pins = "U25", "U26";
+		drive-strength = <2>;
+	};
+
+	pinctrl_i3c1_driving: i3c1-driving {
+		pins = "Y26", "AA24";
+		drive-strength = <2>;
+	};
+
+	pinctrl_i3c2_driving: i3c2-driving {
+		pins = "R25", "AA26";
+		drive-strength = <2>;
+	};
+
+	pinctrl_i3c3_driving: i3c3-driving {
+		pins = "R26", "Y25";
+		drive-strength = <2>;
+	};
+
+	pinctrl_i3c12_driving: i3c12-driving {
+		pins = "W25", "Y23";
+		drive-strength = <3>;
+	};
+/*
+	pinctrl_i3c13_driving: i3c13-driving {
+		pins = "Y24", "W21";
+		drive-strength = <3>;
+	};
+
+	pinctrl_i3c14_driving: i3c14-driving {
+		pins = "AA23", "AC22";
+		drive-strength = <3>;
+	};
+
+	pinctrl_i3c15_driving: i3c15-driving {
+		pins = "AB22", "Y21";
+		drive-strength = <3>;
+	};
+*/
+	pinctrl_rgmii0_driving: rgmii0-driving {
+		pins = "C20", "C19", "A8", "R14", "A7", "P14",
+			   "D20", "A6", "B6", "N14", "B7", "B8";
+		drive-strength = <1>;
+	};
+};
+
+/* Enable UART2 and UART9 for obmc-console. */
+&uart2 {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	status = "okay";
+};
+
+&uart9 {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	status = "okay";
+};
+
+/* Enable UART7 and UART10 for obmc-console. */
+&uart7 {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	status = "okay";
+};
+
+&uart10 {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	status = "okay";
+};
+
+/* UART3, UART13 and UART14 will be tunnelded to LTPI UART channels. */
+&uart3 {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	status = "okay";
+};
+
+&uart13 {
+	status = "okay";
+};
+
+&uart14 {
+	status = "okay";
+};
+
+&uart12 {
+	status = "okay";
+};
+
+&fmc {
+	status = "okay";
+	pinctrl-0 = <&pinctrl_fwspi_quad_default>;
+	pinctrl-names = "default";
+
+	flash@0 {
+		status = "okay";
+		m25p,fast-read;
+		label = "bmc";
+		spi-max-frequency = <12500000>;
+		spi-tx-bus-width = <4>;
+		spi-rx-bus-width = <4>;
+
+		#include "MiOBMC-flash-layout-256-intel-pfr.dtsi"
+	};
+};
+
+&spi0 {
+	status = "okay";
+	pinctrl-0 = <&pinctrl_spi0_default &pinctrl_spi0_cs1_default>;
+	pinctrl-names = "default";
+
+	flash@0 {
+		status = "okay";
+		m25p,fast-read;
+		label = "pnor";
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+		spi-max-frequency = <50000000>;
+	};
+
+	flash@1 {
+		status = "okay";
+		m25p,fast-read;
+		label = "spi0:1";
+		spi-max-frequency = <12500000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+	};
+};
+
+&ltpi0 {
+    /* Retain UART13 on AST2700 side */
+    Uart-tunneling = <0x2>;
+	status = "okay";
+};
+
+#if 0
+&ltpi1 {
+	/* Do not tunnel I2C10 to the HPM */
+	i2c-tunneling = <0x00>;
+	status = "okay";
+};
+#endif
+
+/*
+P0_PRESENT_L cpu-info
+
+*/
+
+&ltpi0_gpio {
+	status = "okay";
+	gpio-line-names =
+		/*00-07*/	"","bmc-boot-ready",
+					"P0_PRESENT_L","",
+					"","BMC_RSTIND_N",
+					"chassis-power-good","power-control",
+		/*08-15*/	"SMB_CPU0_VR_FPGA_ALERT","reset-control",
+					"bios-post-start","nmi-control",
+					"bios-post-complete","FM_CPU0_CLR_CMOS",
+					"IRQ_SMI_CPU0_OUT_LVC3_N","",
+		/*16-23*/	"IRQ_SMBUS_PSU_ALERT_LVC3_N","node-ready-n",
+					"","post-code-0",
+					"","post-code-1",
+					"FM_NODE_ID0","post-code-2",
+		/*24-31*/	"","post-code-3",
+					"","post-code-4",
+					"","post-code-5",
+					"","post-code-6",
+		/*32-39*/	"","post-code-7",
+					"","SPEAKER_BMC_R",
+					"","OCP_S1_MAIN_PWR_EN",
+					"","OCP_S1_AUX_PWR_EN",
+		/*40-47*/ 	"","FM_I3C_HUB_MSEL",
+					"","I3C_MUX_SEL",
+					"","",
+					"","",
+		/*48-55*/ 	"","",
+					"","",
+					"OCP_PRESENT_N","",
+					"","LED_CPU0_CH0_DIMM0_FAULT",
+		/*56-63*/ 	"","LED_CPU0_CH1_DIMM0_FAULT",
+					"P0_I3C_APML_ALERT_L","LED_CPU0_CH2_DIMM0_FAULT",
+					"","LED_CPU0_CH3_DIMM0_FAULT",
+					"","LED_CPU0_CH4_DIMM0_FAULT",
+		/*64-71*/ 	"","LED_CPU0_CH5_DIMM0_FAULT",
+					"","LED_CPU0_CH6_DIMM0_FAULT",
+					"","LED_CPU0_CH7_DIMM0_FAULT",
+					"","LED_CPU0_CH8_DIMM0_FAULT",
+		/*72-79*/ 	"","LED_CPU0_CH9_DIMM0_FAULT",
+					"","LED_CPU0_CH10_DIMM0_FAULT",
+					"","LED_CPU0_CH11_DIMM0_FAULT",
+					"","LED_CPU0_CH12_DIMM0_FAULT",
+		/*80-87*/ 	"","LED_CPU0_CH13_DIMM0_FAULT",
+					"","LED_CPU0_CH14_DIMM0_FAULT",
+					"","LED_CPU0_CH15_DIMM0_FAULT",
+					"","",
+		/*88-95*/ 	"","",
+					"","",
+					"","",
+					"","",
+		/*96-103*/ 	"","",
+					"","",
+					"","",
+					"","",
+		/*104-111*/ "","",
+					"","",
+					"","",
+					"","",
+		/*112-119*/ "","",
+					"","",
+					"","",
+					"","",
+		/*120-127*/ "","",
+					"","",
+					"","",
+					"","",
+		/*128-135*/ "","",
+					"","",
+					"","",
+					"","",
+		/*136-143*/ "","",
+					"","",
+					"","",
+					"","",
+		/*144-151*/ "","",
+					"","",
+					"","",
+					"","",
+		/*152-159*/ "","",
+					"","",
+					"","",
+					"","",
+		/*160-167*/ "","",
+					"","",
+					"","",
+					"","",
+		/*168-175*/ "","",
+					"","",
+					"","",
+					"","",
+		/*176-183*/ "","",
+					"","",
+					"","",
+					"","",
+		/*184-191*/ "","",
+					"","",
+					"","",
+					"","",
+		/*192-199*/ "","",
+					"","",
+					"","",
+					"","",
+		/*200-207*/ "","",
+					"","",
+					"","",
+					"","",
+		/*208-215*/ "","",
+					"","",
+					"","",
+					"","",
+		/*216-223*/ "","",
+					"","",
+					"","",
+					"","";
+};
+
+&mdio0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	ethphy0: ethernet-phy@0 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0>;
+	};
+};
+
+&mac0 {
+	status = "okay";
+
+	phy-mode = "rgmii-id";
+	phy-handle = <&ethphy0>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_rgmii0_default &pinctrl_rgmii0_driving>;
+};
+
+&mac1 {
+    status = "okay";
+
+    phy-mode = "rmii";
+    use-ncsi;
+
+    
+    pinctrl-names = "default";
+    /* If you want to use RMII1 RCLKO as internal clock for RMII,
+     * add &pinctrl_rmii1_rclko_default in pinctrl-0.
+     */
+    pinctrl-0 = <&pinctrl_rmii1_default>;
+};
+
+/*
+&mac3 {
+        status = "okay";
+        pinctrl-names = "default";
+        pinctrl-0 = <&pinctrl_rmii4_default>;
+        clock-names = "MACCLK", "RCLK";
+        use-ncsi;
+};
+*/
+
+&syscon1 {
+	assigned-clocks = <&syscon1 SCU1_CLK_MACHCLK>,
+			  <&syscon1 SCU1_CLK_RGMII>,
+			  <&syscon1 SCU1_CLK_RMII>;
+	assigned-clock-rates = <200000000>, <125000000>, <50000000>;
+};
+
+&jtag1 {
+	status = "okay";
+};
+
+&gpio1 {
+	pinctrl-0 = <&pinctrl_i3c0_3_hv_voltage
+                &pinctrl_i3c0_driving
+                &pinctrl_i3c1_driving
+                &pinctrl_i3c2_driving
+                &pinctrl_i3c3_driving
+                &pinctrl_i3c12_driving
+                /*&pinctrl_i3c12_hv_voltage */
+                /*&pinctrl_i3c13_driving */
+                /*&pinctrl_i3c14_driving*/
+                /*&pinctrl_i3c15_driving*/
+			    >;
+	pinctrl-names = "default";
+
+	gpio-line-names =
+		/*A0-A7*/ "","","","","","","","",
+		/*B0-B7*/ "","","","","","","","",
+		/*C0-C7*/ "","","","","","","","",
+		/*D0-D7*/ "","","","","","","","",
+		/*E0-E7*/ "spi-mux-bios","PWREN_USB_PWR_BMC","identify-led","","","","","",
+		/*F0-F7*/ "","","","","","","","",
+		/*G0-G7*/ "","","","","","","","",
+		/*H0-H7*/ "","","","","","","","",
+		/*I0-I7*/ "","","","","","","","",
+		/*J0-J7*/ "","","","","","","","",
+		/*K0-K7*/ "","","","","","","","",
+		/*L0-L7*/ "","","","","","","bmc-ready-n","",
+		/*M0-M7*/ "","","","","","","","",
+		/*N0-N7*/ "","","","","","","","",
+		/*O0-O7*/ "","","","","","","power-button","",
+		/*P0-P7*/ "","","","","reset-button","","","",
+		/*Q0-Q7*/ "","","","","","","","",
+		/*R0-R7*/ "","","","","","","","",
+		/*S0-S7*/ "","","","","","","","",
+		/*T0-T7*/ "","","","","","","","",
+		/*U0-U7*/ "","","","","","","","",
+		/*V0-V7*/ "","power-on-led-scm","identify-button","","","","","",
+		/*W0-W7*/ "","","","","","","","",
+		/*X0-X7*/ "","","","","","","","",
+		/*Y0-Y7*/ "","","","","","","","",
+		/*Z0-Z7*/ "","","","","","","","",
+		/*AA0-AA7*/ "","","","","","","","",
+		/*AB0-AB7*/ "","","","","","","","",
+		/*AC0-AC7*/ "","","","","","","","",
+		/*AD0-AD7*/ "","","","","","","","",
+		/*AE0-AE7*/ "","","","","","","","";
+};
+
+
+&sgpiom0 {
+    status = "okay";
+};
+
+&sgpiom1 {
+    status = "okay";
+};
+
+// TODO: Used on M2810Z6?
+/* AST2700 A1 support SGPIO slave to 72*2 pins. */
+/* The SGPIO slave table is defined in Chapter 7 of the AST2700 LTPI Design Guide v10.pdf. */
+/* line 0:BMC_SGPI0(SCM_GPI0), 1:BMC_SGPO0(SCM_GPO0), 2:BMC_SGPI1(SCM_GPI1), 3:BMC_SGPO1(SCM_GPO1), etc... */
+/* line 32:BMC_SGPI16(LTPI0_INL80), 33:BMC_SGPO16(LTPI0_ONL80), 34:LTPI0_INL81, 35:LTPI0_ONL81, etc... */
+/* BMC_SGPI[15:0] = SCM_GPI0[15:0], BMC_SGPO[15:0] = BMC_SGPO0[15:0] */
+/* BMC_SGPI[23:16] = LTPI0_INL[87:80], BMC_SGPO[23:16] = LTPI0_ONL[87:80] */
+/* BMC_SGPI[31:24] = LTPI1_INL[87:80], BMC_SGPO[31:24] = LTPI1_ONL[87:80] */
+/* BMC_SGPI[47:32] = LTPI0_INL[15:0],  BMC_SGPO[47:32] = LTPI0_ONL[15:0] */
+/* BMC_SGPI[63:48] = LTPI1_INL[15:0],  BMC_SGPO[63:48] = LTPI1_ONL[15:0] */
+/* BMC_SGPI[71:64] = SREG_GPO[7:0],    BMC_SGPO[71:64] = SREG_GPI[7:0] */
+/* The designe guide only define SCM_GPO9(FP_PWR_BTN_PFR_N) for PFR output pin. */
+/* We use AST2700 SGPIOS line 18 (FP_PWR_BTN_PFR_N_BMC_IN) for x86-power-control power button input. */
+&sgpios {
+	status = "okay";
+	gpio-line-names =
+		/*00-07*/ "","","","","","","","",
+		/*08-15*/ "","","","","","","","",
+		/*16-23*/ "","","","","","","","",
+		/*24-31*/ "","","","","","","","",
+		/*32-39*/ "","","","","","","","",
+		/*40-47*/ "","","","","","","","",
+		/*48-55*/ "","","","","","","","",
+		/*56-63*/ "","","","","","","","",
+		/*64-71*/ "","","","","","","","",
+		/*72-79*/ "","","","","","","","",
+		/*80-87*/ "","","","","","","","",
+		/*88-95*/ "","","","","","","","",
+		/*96-103*/ "","","","","","","","",
+		/*104-111*/ "","","","","","","","",
+		/*112-119*/ "","","","","","","","",
+		/*120-127*/ "","","","","","","","",
+		/*128-135*/ "","","","","","","","",
+		/*136-143*/ "","","","","","","","";
+};
+
+&espi0 {
+	status = "okay";
+	perif-dma-mode;
+	perif-mmbi-enable;
+	perif-mmbi-src-addr = <0x0 0xa8000000>;
+	perif-mmbi-tgt-memory = <&espi0_mmbi_memory>;
+	perif-mmbi-instance-num = <0x1>;
+	perif-mcyc-enable;
+	perif-mcyc-src-addr = <0x0 0x98000000>;
+	perif-mcyc-size = <0x0 0x10000>;
+	oob-dma-mode;
+	flash-dma-mode;
+};
+
+#if 0 //eSPI1 and SD are multi-functional pin, SD default on
+&espi1 {
+	status = "okay";
+	perif-dma-mode;
+	perif-mmbi-enable;
+	perif-mmbi-src-addr = <0x0 0xa8000000>;
+	perif-mmbi-tgt-memory = <&espi1_mmbi_memory>;
+	perif-mmbi-instance-num = <0x1>;
+	perif-mcyc-enable;
+	perif-mcyc-src-addr = <0x0 0x98000000>;
+	perif-mcyc-size = <0x0 0x10000>;
+	oob-dma-mode;
+	flash-dma-mode;
+};
+#endif
+
+#if 0
+&i2c0 {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+};
+
+&i2c2 {
+	status = "okay";
+};
+
+&i2c3 {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+};
+
+&i2c5 {
+	status = "okay";
+};
+#endif
+
+
+&SCI_SCM_A47 {
+	status = "okay";
+};
+
+&SCI_SCM_A15 {
+	status = "okay";
+	mhs_fru@50 {
+		compatible = "atmel,24c256";
+		reg = <0x50>;
+		pagesize = <16>;
+	};
+};
+
+&SCI_SCM_A43 {
+	status = "okay";
+};
+
+&SCI_SCM_A26 {
+	/* A26/A27 PDB-PMBUS*/
+	status = "okay";
+};
+
+&SCI_SCM_A39 {
+    /* I3C_MNG_BMC_SCM */
+	status = "okay";
+    initial-role = "primary";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <400000>;
+    mctp-controller;
+
+    /*
+    sbrmi@0,3c000000000 {
+        compatible = "amd,sbrmi";
+        reg = <0x3c 0x00 0x00>;
+    };
+    sbtsi@0,4c000000000 {
+        compatible = "amd,sbtsi";
+        reg = <0x4c 0x00 0x00>;
+    };
+    */
+    /* Lost i3c5
+    sbrmi@0,00000001118 {
+        reg = <0x00 0x0000 0x00001118>;
+        assigned-address = <0x3c>;
+    };
+    sbtsi@0,00000000118 {
+        reg = <0x00 0x0000 0x00000118>;
+        assigned-address = <0x4c>;
+    };
+    */
+    /* I3c5 Alive, but driver not found
+    sbrmi@0,22400001118 {
+        reg = <0x00 0x0224 0x00001118>;
+        assigned-address = <0x3c>;
+    };
+    sbtsi@0,22400000118 {
+        reg = <0x00 0x0224 0x00000118>;
+        assigned-address = <0x4c>;
+    };
+    */
+
+    /*
+    sbrmi@0,22400000002 {
+        compatible = "amd,sbrmi-i3c";
+        reg = <0x00 0x0224 0x00000002>;
+        assigned-address = <0x3c>;
+    };
+    sbtsi@0,22400000001 {
+        compatible = "amd,sbtsi-i3c";
+        reg = <0x00 0x0224 0x00000001>;
+        assigned-address = <0x4c>;
+    };
+    */
+
+    // Source https://github.com/AMDESE/linux-aspeed/blob/integ_sp8/arch/arm64/boot/dts/aspeed/
+	sbtsi_p0_iod0: sbtsi@0,22400000118 {
+		reg = <0x0 0x224 0x00000118>;
+		assigned-address = <0x4c>;
+	};
+
+	sbrmi_p0_iod0: sbrmi@0,22400001118 {
+		reg = <0x0 0x224 0x00001118>;
+		assigned-address = <0x3c>;
+	};
+
+	sbtsi_p0_iod0_AB: sbtsi@0,22400000119 {
+		reg = <0x0 0x224 0x00000119>;
+		assigned-address = <0x4c>;
+	};
+
+	sbrmi_p0_iod0_AB: sbrmi@0,22400001119 {
+		reg = <0x0 0x224 0x00001119>;
+		assigned-address = <0x3c>;
+	};
+
+	scoob_p0: scoob@0,22400002118 {
+		reg = <0x0 0x224 0x00002118>;
+		mrl = <69>;
+		mwl = <69>;
+	};
+
+	scoob_p0_AB: scoob@0,22400002119 {
+		reg = <0x0 0x224 0x00002119>;
+		mrl = <69>;
+		mwl = <69>;
+	};
+};
+
+/ {
+	/* Alert_L associated with socket 0 */
+	alertl_sock0 {
+		compatible = "apml-venice-alertl";
+		status = "okay";
+		socket-num =  /bits/ 8 <0>;
+		gpios = <&ltpi0_gpio 58 GPIO_ACTIVE_LOW>;
+	};
+};
+
+
+
+&SCI_SCM_A17 {
+	status = "okay";
+};
+
+&SCI_SCM_A49 {
+	status = "okay";
+};
+
+&SCI_SCM_A61 {
+	status = "okay";
+};
+
+&SCI_SCM_A45 {
+	status = "okay";
+    //pinctrl-0 = <&pinctrl_i2c13_default>;
+    pinctrl-0 = <&pinctrl_di2c13_default>;
+};
+
+&SCI_SCM_B39 {
+	status = "okay";
+    //pinctrl-0 = <&pinctrl_i2c14_default>;
+    pinctrl-0 = <&pinctrl_di2c14_default>;
+
+};
+
+&SCI_SCM_B41 {
+	status = "okay";
+    //pinctrl-0 = <&pinctrl_i2c15_default>;
+    pinctrl-0 = <&pinctrl_di2c15_default>;
+};
+
+&SCI_HPM_A15 {
+    clock-frequency = <100000>;
+	scm_fru@51 {
+		compatible = "atmel,24c64";
+		reg = <0x51>;
+		pagesize = <16>;
+	};
+
+    //DO NOT REMOVE as adc_u24 is mandatory for M2810Z6 in device tree.
+	i2c-mux@70 {
+		compatible = "nxp,pca9546";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-mux-idle-disconnect;
+
+		Sensor_Voltage: i2c@0 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <0>;
+
+			adc_u24: adc@14 {
+				compatible = "lltc,ltc2497";
+				reg = <0x14>;
+				vref-supply = <&voltage_mon_reg>;
+				#io-channel-cells = <1>;
+			};
+		};
+
+		Sensor_Temp: i2c@1 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <1>;
+		};
+
+		Riser_MXIO_Slot1: i2c@2 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <2>;
+		};
+
+		Riser_MXIO_Slot2: i2c@3 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <3>;
+		};
+	};
+};
+
+&SCI_HPM_A17 {
+    clock-frequency = <100000>;
+};
+
+&SCI_HPM_A26 {
+    // PDB/INTP
+    clock-frequency = <100000>;
+    multi-master;
+};
+
+&SCI_HPM_A47 {
+    clock-frequency = <100000>;
+    #if 1
+	i2c-mux@71 {
+		compatible = "nxp,pca9546";
+		reg = <0x71>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-mux-idle-disconnect;
+	};
+    #endif
+};
+
+&SCI_HPM_A49 {
+    clock-frequency = <100000>;
+};
+
+&SCI_HPM_A45 {
+    clock-frequency = <100000>;
+    #if 1
+	i2c-mux@70 {
+		compatible = "nxp,pca9548";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-mux-idle-disconnect;
+	};
+	i2c-mux@71 {
+		compatible = "nxp,pca9548";
+		reg = <0x71>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-mux-idle-disconnect;
+	};
+    #endif
+};
+
+&SCI_HPM_A61 {
+    status = "okay";
+    initial-role = "primary";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <100000>;
+
+    hub_u10: hub@0,4CC00000001 {
+        reg = <0x00 0x04CC 0x00000001>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <0>;
+        id-cp1 = <0>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@4 {
+            compatible = "i3c-hub-smbus";
+            reg = <4>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@5 {
+            compatible = "i3c-hub-smbus";
+            reg = <5>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@6 {
+            compatible = "i3c-hub-smbus";
+            reg = <6>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@7 {
+            compatible = "i3c-hub-smbus";
+            reg = <7>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+    hub2: hub@0,4CC00000002 {
+        reg = <0x00 0x04CC 0x00000002>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <0>;
+        id-cp1 = <1>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@4 {
+            compatible = "i3c-hub-smbus";
+            reg = <4>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@5 {
+            compatible = "i3c-hub-smbus";
+            reg = <5>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@6 {
+            compatible = "i3c-hub-smbus";
+            reg = <6>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@7 {
+            compatible = "i3c-hub-smbus";
+            reg = <7>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+    hub3: hub@0,4CC00000003 {
+        reg = <0x00 0x04CC 0x00000003>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <0>;
+        id-cp1 = <3>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+    hub12: hub@0,4CC00000012 {
+        reg = <0x00 0x04CC 0x00000012>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <1>;
+        id-cp1 = <2>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+    hub13: hub@0,4CC00000013 {
+        reg = <0x00 0x04CC 0x00000013>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <1>;
+        id-cp1 = <3>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <50>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+};
+
+&SCI_HPM_B39 {
+    clock-frequency = <100000>;
+    multi-master;
+
+    #if 1
+    pdb: cpld-m810z6-pdb@40 {
+        compatible = "mic,cpld-m810z6-pdb";
+        reg = <0x40>;
+        gpio-controller;
+        #gpio-cells = <2>;
+
+        node-id-gpios = <&ltpi0_gpio 22 GPIO_ACTIVE_HIGH>;
+
+        gpio-line-names =
+        "PSU1_PRESENT_N","PWRGD_PSU1_PWROK",
+        "IRQ_SMBUS_PSU1_ALERT_LVC3_N","PSU1_ACGD_N",
+        "","",
+        "","",
+        "PSU2_PRESENT_N","PWRGD_PSU2_PWROK",
+        "IRQ_SMBUS_PSU2_ALERT_LVC3_N","PSU2_ACGD_N",
+        "","",
+        "","",
+        "N1_FM_NODE_ID","N1_PRSNT_N",
+        "N1_PSU_ALERT_N","N1_CPLD_PSUACGD",
+        "","",
+        "","",
+        "N2_FM_NODE_ID","N2_PRSNT_N",
+        "N2_PSU_ALERT_N","N2_CPLD_PSUACGD",
+        "","",
+        "","",
+        "FAN1_PRESENT_N","FAN2_PRESENT_N",
+        "FAN3_PRESENT_N","FAN4_PRESENT_N",
+        "","",
+        "","",
+        "FM_FAN1_LED_N","FM_FAN2_LED_N",
+        "FM_FAN3_LED_N","FM_FAN4_LED_N",
+        "","",
+        "","",
+        "N1_FM_MAST_SET_CPLD_LVC3","N2_FM_MAST_SET_CPLD_LVC3",
+        "","",
+        "","",
+        "","",
+        "N1_REMOTE_G3_L","N1_BMC_EXTRST_N",
+        "","",
+        "","",
+        "","",
+        "N2_REMOTE_G3_L","N2_BMC_EXTRST_N",
+        "","",
+        "","",
+        "","",
+        "FM_CPLD_PMBUS_SEL","",
+        "","",
+        "FM_CPLD_UPDATE_SEL","",
+        "","";
+
+        pdb_pwm0:pwm@0 {
+            reg = <0>;
+            #cooling-cells = <2>;
+            cooling-levels = <0 64 128 192 255>;
+        };
+        pdb_pwm1:pwm@1 {
+            reg = <1>;
+            #cooling-cells = <2>;
+            cooling-levels = <0 64 128 192 255>;
+        };
+    };
+    #endif
+};
+
+&SCI_HPM_B41 {
+    clock-frequency = <100000>;
+};
+
+#define JESD300_SPD_I3C_MODE(bus, index, addr) \
+spd_ ## bus ## _ ## index: spd@addr,4cc5118 ## index ## 000 { \
+        reg = <0x ## addr 0x4cc 0x5118 ## index ## 000>; \
+        assigned-address = <0x ## addr>; \
+        dcr = /bits/ 8 <0xda>; \
+        bcr = /bits/ 8 <0x6>; \
+}
+#if 0
+
+&i3c4 {
+    /* SCI: A41/A42 */
+    status = "okay";
+    initial-role = "primary";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <100000>;
+};
+
+#else
+
+&SCI_HPM_A51 {
+	initial-role = "primary";
+	status = "okay";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <100000>;
+
+    hub_u46: hub@0,4CC00000001 {
+        reg = <0x00 0x04CC 0x00000001>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <0>;
+        id-cp1 = <0>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+
+        target-port@0 {
+            compatible = "i3c-hub-smbus";
+            reg = <0>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-smbus";
+            reg = <1>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-smbus";
+            reg = <2>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-smbus";
+            reg = <3>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@4 {
+            compatible = "i3c-hub-smbus";
+            reg = <4>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@5 {
+            compatible = "i3c-hub-smbus";
+            reg = <5>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@6 {
+            compatible = "i3c-hub-smbus";
+            reg = <6>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+        target-port@7 {
+            compatible = "i3c-hub-smbus";
+            reg = <7>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            clock-frequency = <100000>;
+            idle-disconnect;
+        };
+    };
+};
+
+&SCI_HPM_A41 {
+    /* SCI: A41/A42 */
+    status = "okay";
+    initial-role = "primary";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <100000>;
+
+    /*
+    hub_u5: hub@0,4CC00000001 {
+        reg = <0x00 0x04CC 0x00000001>;
+        dcr = /bits/ 8 <0xc2>;
+        id-csel = <0>;
+        id-cp1 = <0>;
+	    #address-cells = <1>;
+	    #size-cells = <0>;
+
+        control-port {
+          port-name = "CP0";
+          io-microvolt = <1000000>;
+          io-strength-ohms = <20>;
+          vio-source = "external";
+        };
+
+        target-group-0 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <500>;
+          vio-source = "internal";
+        };
+
+        target-group-1 {
+          io-microvolt = <1800000>;
+          io-strength-ohms = <20>;
+          io-internal-pullups-ohms = <1000>;
+          vio-source = "internal";
+        };
+
+        target-port@0 {
+            compatible = "i3c-hub-i3c";
+            reg = <0>;
+            idle-disconnect;
+        };
+        target-port@1 {
+            compatible = "i3c-hub-i3c";
+            reg = <2>;
+            idle-disconnect;
+        };
+        target-port@2 {
+            compatible = "i3c-hub-i3c";
+            reg = <2>;
+            idle-disconnect;
+        };
+        target-port@3 {
+            compatible = "i3c-hub-i3c";
+            reg = <3>;
+            idle-disconnect;
+        };
+        target-port@4 {
+            compatible = "i3c-hub-i3c";
+            reg = <4>;
+            idle-disconnect;
+        };
+        target-port@5 {
+            compatible = "i3c-hub-i3c";
+            reg = <5>;
+            idle-disconnect;
+        };
+        target-port@6 {
+            compatible = "i3c-hub-i3c";
+            reg = <6>;
+            idle-disconnect;
+        };
+        target-port@7 {
+            compatible = "i3c-hub-i3c";
+            reg = <7>;
+            idle-disconnect;
+        };
+    };
+    */
+};
+
+&i3c6 {
+    status = "okay";
+    initial-role = "primary";
+    internal-pullup = <2>;
+    i3c-scl-hz = <1000000>;
+    i2c-scl-hz = <100000>;
+};
+
+#endif
