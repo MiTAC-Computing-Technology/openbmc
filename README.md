@@ -2,8 +2,8 @@
 # MiOBMC (Branch: 2.18.0-MiOBMC)
 
 ## Release Information
-* **Release Quarter:** 2026 Q3
-* **Upload Date:** 2026-09-29
+* **Release Quarter:** 2026 Q4
+* **Upload Date:** 2026-12-17
 * **Base Version:** 2.18.0
 
 This branch contains the supported platform of MiTAC's products which includes
@@ -219,7 +219,7 @@ The Technical Steering Committee (TSC) guides the project. Members are:
 ## Contact
   
 MiTAC Computing Technology Corp.
-- Mail: hancock.chang@mitaccomputing.com
+- Mail: hancock.chang@mitaccomputing.com, jane.hu@mitaccomputing.com
   
 openBMC Community
 - Mail: openbmc@lists.ozlabs.org
